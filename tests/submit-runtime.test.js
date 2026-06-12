@@ -1,0 +1,62 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  classifyConfirmOrderResponse,
+  ConfirmOrderTracker
+} from "../src/submit-runtime.js";
+
+test("ConfirmOrderTracker binds a response to the exact request object", async () => {
+  const tracker = new ConfirmOrderTracker();
+  const request = {};
+  const attempt = tracker.begin({
+    courtText: "场地7",
+    slot: "21:00-22:00"
+  });
+
+  assert.equal(tracker.attachRequest(request), attempt);
+  assert.equal(
+    tracker.resolveResponse(request, {
+      code: 500,
+      msg: "场地7 2026-06-19 21:00-22:00 已被预定，请重新选择时段。"
+    }),
+    attempt
+  );
+  assert.equal((await attempt.responsePromise).code, 500);
+});
+
+test("late responses from an abandoned attempt cannot settle a new attempt", () => {
+  const tracker = new ConfirmOrderTracker();
+  const oldRequest = {};
+  const oldAttempt = tracker.begin();
+  tracker.attachRequest(oldRequest);
+  tracker.abandon(oldAttempt);
+
+  const newAttempt = tracker.begin();
+  assert.equal(tracker.resolveResponse(oldRequest, { code: 0 }), null);
+  assert.equal(tracker.activeAttempt, newAttempt);
+});
+
+test("ConfirmOrder response classification separates retry and rejection scopes", () => {
+  assert.equal(classifyConfirmOrderResponse({
+    code: 500,
+    msg: "非法请求"
+  }).action, "retry-same");
+  assert.equal(classifyConfirmOrderResponse({
+    code: 500,
+    msg: "场地7 2026-06-19 21:00-22:00 已被预定，请重新选择时段。"
+  }).action, "reject-selection");
+  assert.equal(classifyConfirmOrderResponse({
+    code: 301,
+    msg: "该时间段已有个人预约订单，请勿冲突预定"
+  }).action, "reject-time");
+  assert.equal(classifyConfirmOrderResponse({
+    code: 0,
+    data: "order-id",
+    msg: "操作成功"
+  }).action, "success");
+  assert.equal(classifyConfirmOrderResponse({
+    code: "0",
+    data: "order-id",
+    msg: "操作成功"
+  }).action, "success");
+});

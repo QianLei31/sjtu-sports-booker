@@ -70,7 +70,27 @@ async function isLoggedIn(page, config) {
     }
   }
 
-  return true;
+  return page.evaluate(async () => {
+    if (!sessionStorage.getItem("token")) {
+      return false;
+    }
+
+    try {
+      const response = await fetch(
+        "/appointment/disabled/getAppintmentAndSysUserbyUser",
+        {
+          method: "POST"
+        }
+      );
+      const data = await response.json();
+      const message = String(data?.msg ?? "");
+      return Number(data?.code) === 0 &&
+        !message.includes("登录超时") &&
+        !message.includes("还未登录");
+    } catch {
+      return false;
+    }
+  }).catch(() => false);
 }
 
 async function waitForLogin(page, config, timeoutMs) {

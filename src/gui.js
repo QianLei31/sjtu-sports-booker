@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { ensureDir, loadConfig, resolveFromRoot, timestamp } from "./common.js";
+import { createTaskConfigDocument } from "./config-runtime.js";
 
 const port = Number(process.env.GUI_PORT ?? 4317);
 const publicDir = resolveFromRoot("public");
@@ -291,12 +292,11 @@ async function createScheduledTaskSnapshot(at) {
   const profileDir = path.join(".auth", "task-profiles", slug);
   const sourceProfileDir = resolveFromRoot(config.profileDir);
   const targetProfileDir = resolveFromRoot(profileDir);
-  const taskConfig = {
-    ...config,
+  const taskConfig = createTaskConfigDocument(config, {
     profileDir,
     taskName,
     taskStartTime: at
-  };
+  });
 
   await ensureDir(tasksDir);
   await fs.rm(targetProfileDir, {
@@ -345,7 +345,9 @@ async function readTaskConfig(configFilePath) {
   }
 
   try {
-    return JSON.parse(await fs.readFile(resolved, "utf8"));
+    return await loadConfig({
+      configuredPath: resolved
+    });
   } catch {
     return null;
   }

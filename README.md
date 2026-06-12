@@ -1,6 +1,8 @@
-# SJTU badminton booking helper
+# SJTU sports booking helper
 
 这个小工具用 Playwright 打开正常浏览器，在上海交通大学体育场馆预约平台按配置选择项目、日期、时段和场地。登录凭据只保存在本地 `.auth` 忽略目录或环境变量中；验证码仍需要人工确认。默认 `dryRun`，先截图验证流程，再改成正式提交。
+
+定时模式会保留一个不刷新的主抢单页面，同时启动一个独立观察浏览器和放号 API 探测。任一探测先看到目标日期后，观察浏览器立即退出，主浏览器刷新并完成选格、条款确认和下单。观察浏览器的刷新不会影响主页面里已经预热的 Vue 状态。
 
 ## 安装
 
@@ -60,6 +62,10 @@ http://127.0.0.1:4317/mock-jaccount.html
 - `dateOffsetDays`: 预约几天后的场地；交大一般中午 12 点放 7 天后的场，默认 `7`
 - `preloadBeforeRelease`: 默认 `true`，会提前进入对应场馆详情页，在详情页等到 `releaseTime`
 - `refreshAtRelease`: 默认 `true`，到 12 点后刷新详情页
+- `releaseApiPollEnabled`: 默认 `true`，提前少量时间轮询官网放号接口
+- `releaseExactPageProbeEnabled`: 默认 `true`，启用独立观察浏览器；它只负责快速刷新和发现目标日期
+- `releaseObserverReloadIntervalMs`: 观察浏览器两次刷新之间的等待，默认 `80` 毫秒
+- `releaseObserverTimeoutMs`: 观察浏览器等待放号的最长时间，默认 `180000` 毫秒
 - `dateAppearWaitMs`: 放场后等待目标日期出现的最长时间，默认 `180000` 毫秒；目标日期没出现时会快速刷新并重试，避免网站延迟放场导致直接退出
 - `nowDateAppearWaitMs`: 使用 `--now` 立即执行时等待目标日期出现的最长时间，默认 `10000` 毫秒
 - `datePollIntervalMs`: 日期检查间隔，默认 `80` 毫秒
@@ -67,10 +73,15 @@ http://127.0.0.1:4317/mock-jaccount.html
 - `postDateClickDelayMs`: 点日期后等待场地格刷新的时间，默认 `50`
 - `seatScanAttempts`: 每次抢场最多扫格次数，默认 `25`
 - `seatScanDelayMs`: 没扫到时两次扫描之间的间隔，默认 `60` 毫秒；一次扫描会在页面内按时段优先级检查所有目标格
-- `afterSeatClickDelayMs`: 选中格子后进入下单步骤前的短等待，默认 `80` 毫秒
+- `afterSeatClickDelayMs`: 选中格子后进入下单步骤前的短等待，默认 `0` 毫秒
 - `submitStepDelayMs`: 下单步骤间的短等待，默认 `120` 毫秒；弹窗/订单页出现会提前继续
 - `submitStateWaitMs`: 等“预订须知”弹窗或订单页出现的上限，默认 `900` 毫秒
-- `postSubmitConfirmMs`: 点“提交订单”后等待待支付/订单状态或服务器拒绝提示的最长时间，默认 `5000` 毫秒
+- `postSubmitConfirmMs`: 点“提交订单”后等待待支付/订单状态或服务器拒绝提示的最长时间，默认 `6000` 毫秒
+- `unknownSubmitGraceMs`: 已发出下单请求但响应未到时额外保留当前选择的时间，默认 `3000` 毫秒
+- `bookingSubmitAttempts`: 大于 `0` 时限制尝试格子数；默认 `0` 表示持续尝试未测格子，直到无格可选
+- `bookingSubmitSafetyLimit`: `bookingSubmitAttempts` 为 `0` 时的防死循环上限，默认 `100`
+- `sameSelectionSubmitRetries`: 对“非法请求”等瞬时响应重试同一个格子的次数，默认 `2`
+- `agreementClickDelayMs`: 条款勾选后的兜底等待，默认 `50` 毫秒；正常路径优先直接调用官网组件的下单方法
 - `postSubmitSettleMs`: 最后提交订单后的收尾等待，默认 `1000` 毫秒
 - `captureLiveScreenshots`: 默认 `false`，正式抢场时不在关键路径截图；dry-run 仍会截图
 - `autoRefreshLoginBeforeBooking`: 默认 `true`，预约脚本启动后如果发现已经登出，会自动点登录并填写本地凭据；如果页面要求验证码，会保存截图并明确失败，不会继续抢场
@@ -109,7 +120,7 @@ npm run desktop
 npm run gui
 ```
 
-然后访问 `http://127.0.0.1:4317`。GUI 里可以选择项目、校区、指定场馆或任意场馆，并直接保存配置、登录、dry-run、正式下单或注册每日任务。右侧“每日任务”的“任务启动时间”决定 Windows 计划任务几点启动；左侧“放场时间”决定脚本进入页面后等到几点开始抢。每次点击“注册每日任务”都会新增一个独立任务，并把当时的配置保存到 `tasks/*.json` 快照里。右侧“已有任务”会列出当前这个工具创建的 Windows 计划任务，可以刷新、启用、禁用、单独删除或删除全部。
+然后访问 `http://127.0.0.1:4317`。GUI 里可以选择项目、校区、指定场馆或任意场馆，并直接保存配置、登录、dry-run、正式下单或注册每日任务。右侧“每日任务”的“任务启动时间”决定 Windows 计划任务几点启动；左侧“放场时间”决定脚本进入页面后等到几点开始抢。每次点击“注册每日任务”都会新增一个独立任务，并把项目、场馆、时段等任务专属选择保存到 `tasks/*.json`。运行速度、登录检查和失败处理等公共参数始终从当前 `config.json` 读取，因此旧任务也会自动获得后续修复。右侧“已有任务”可以刷新、启用、禁用、单独删除或删除全部。
 
 ```powershell
 npm run book -- --dry-run --now
@@ -123,7 +134,7 @@ npm run book -- --live --now
 
 ## 每天定时
 
-注册 Windows 任务计划，默认每天 `11:55:00` 启动脚本。GUI 注册任务时会使用“任务启动时间”，并为每个任务生成独立配置快照和独立浏览器 profile，多个任务可以同时保留，也可以在相近时间触发。如果直接用命令行则仍使用脚本默认值，或手动传 `-At`、`-ConfigPath`。脚本会先刷新/恢复登录态并进入场馆详情页，在页面里等到配置里的 `releaseTime`，到点刷新后立刻抢：
+注册 Windows 任务计划，默认每天 `11:55:00` 启动脚本。GUI 注册任务时会使用“任务启动时间”，并为每个任务生成独立浏览器 profile。多个项目任务可以在相近时间同时触发，工具本身不会禁止同账号的重叠时段；最终是否允许由官网订单接口决定。共享登录态文件采用跨进程锁和原子写入，避免多个任务同时保存时写坏 JSON。如果直接用命令行则仍使用脚本默认值，或手动传 `-At`、`-ConfigPath`。
 
 ```powershell
 npm run schedule
@@ -139,4 +150,6 @@ npm run unschedule
 
 也可以在 GUI 的“已有任务”里管理：`禁用` 会临时停掉任务但保留配置，`启用` 会恢复，`删除` 会从 Windows 计划任务里移除；`删除全部任务` 会移除这个工具创建的所有任务和对应配置快照。
 
-正式启用前建议先 dry run 一次，并确认学校预约规则允许这类自动化。
+每次下单都按对应的 Playwright Request 对象关联官网 `ConfirmOrder` 响应。只有 `code=0` 或明确的订单/支付页面才算成功；明确“已被预定”才会跳过格子；结果未知时会保留当前选择并停止，避免因误判而重复下单。
+
+正式启用前建议先 dry run 一次，并确认学校预约规则允许这类自动化。验证码自动识别不在当前实现中，若 jAccount 要求验证码，任务会截图并明确失败。

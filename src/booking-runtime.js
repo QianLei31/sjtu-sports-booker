@@ -101,6 +101,44 @@ export function firstNewSubmitRejection(text, ignoredRejections = []) {
   return parseSubmitRejections(text).find((reason) => !ignored.has(reason)) ?? "";
 }
 
+export function rejectedSelectionForOutcome(
+  reason,
+  fallbackSelection,
+  action = "reject-selection"
+) {
+  if (action === "reject-time" && fallbackSelection?.slot) {
+    return {
+      courtText: "*",
+      slot: fallbackSelection.slot
+    };
+  }
+
+  const text = String(reason ?? "");
+  const conflictMatch = text.match(
+    /该时间段\s*20\d{2}-\d{2}-\d{2}\s+(\d{2}:00-\d{2}:00).*已有个人预约订单/
+  );
+
+  if (conflictMatch) {
+    return {
+      courtText: "*",
+      slot: conflictMatch[1]
+    };
+  }
+
+  const courtMatch = text.match(
+    /场地(\d+)\s+20\d{2}-\d{2}-\d{2}\s+(\d{2}:00-\d{2}:00)/
+  );
+
+  if (courtMatch) {
+    return {
+      courtText: `场地${courtMatch[1]}`,
+      slot: courtMatch[2]
+    };
+  }
+
+  return fallbackSelection ?? null;
+}
+
 export function targetDateIso(offsetDays, now = new Date()) {
   const date = new Date(now);
   date.setDate(date.getDate() + Number(offsetDays));
@@ -112,9 +150,8 @@ export function targetDateIso(offsetDays, now = new Date()) {
 
 export function analyzeDateProbeResponse(response, targetDate) {
   const message = String(response?.data?.msg ?? "");
-  const expired = response?.redirected &&
-      String(response?.url ?? "").includes("/login") ||
-    response?.data?.code === 401 ||
+  const expired = String(response?.url ?? "").includes("/login") ||
+    Number(response?.data?.code) === 401 ||
     message.includes("登录超时") ||
     message.includes("还未登录");
 
@@ -134,7 +171,7 @@ export function analyzeDateProbeResponse(response, targetDate) {
     };
   }
 
-  if (response?.data?.code !== 0 || !Array.isArray(response?.data?.data)) {
+  if (Number(response?.data?.code) !== 0 || !Array.isArray(response?.data?.data)) {
     return {
       expired: false,
       reason: `date probe returned code=${response?.data?.code ?? "unknown"} msg=${message || "unknown"}`,

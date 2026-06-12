@@ -6,6 +6,7 @@ import {
   clickVisibleDateCandidate,
   firstNewSubmitRejection,
   parseSubmitRejections,
+  rejectedSelectionForOutcome,
   targetDateIso
 } from "../src/booking-runtime.js";
 
@@ -68,6 +69,30 @@ test("submit rejection parsing detects the busy-server venue retry message", () 
   assert.equal(firstNewSubmitRejection(message), message);
 });
 
+test("time-level rejection skips every court in the selected slot", () => {
+  assert.deepEqual(rejectedSelectionForOutcome(
+    "该时间段已有个人预约订单，请勿冲突预定",
+    {
+      courtText: "场地7",
+      slot: "21:00-22:00"
+    },
+    "reject-time"
+  ), {
+    courtText: "*",
+    slot: "21:00-22:00"
+  });
+  assert.deepEqual(rejectedSelectionForOutcome(
+    "场地7 2026-06-19 21:00-22:00 已被预定，请重新选择时段。",
+    {
+      courtText: "场地2",
+      slot: "21:00-22:00"
+    }
+  ), {
+    courtText: "场地7",
+    slot: "21:00-22:00"
+  });
+});
+
 test("date probe analyzer distinguishes release state from login expiry", () => {
   const waiting = analyzeDateProbeResponse({
     contentType: "application/json",
@@ -83,7 +108,7 @@ test("date probe analyzer distinguishes release state from login expiry", () => 
   const released = analyzeDateProbeResponse({
     contentType: "application/json",
     data: {
-      code: 0,
+      code: "0",
       data: [
         { date: "2026-06-18", dateId: "new" }
       ]

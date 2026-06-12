@@ -20,9 +20,19 @@ import {
   clickVisibleDateCandidate,
   firstNewSubmitRejection,
   parseSubmitRejections,
+  rejectedSelectionForOutcome,
   targetDateIso
 } from "./booking-runtime.js";
 import { synchronizeClock } from "./time-sync.js";
+import {
+  classifyConfirmOrderResponse,
+  ConfirmOrderTracker
+} from "./submit-runtime.js";
+import {
+  createReleaseObserver,
+  probeReleaseWithObserver
+} from "./release-observer.js";
+import { triggerDirectConfirmOrder } from "./direct-submit.js";
 
 function hasFlag(name) {
   return process.argv.includes(name);
@@ -52,38 +62,36 @@ function normalizeSlotStart(slot) {
 }
 
 class SubmitRejectedError extends Error {
-  constructor(reason) {
+  constructor(reason, action = "reject-selection") {
     super(`Submit rejected: ${reason}`);
     this.name = "SubmitRejectedError";
+    this.action = action;
     this.reason = reason;
   }
 }
 
-function submitRejectionSelection(reason) {
-  const text = String(reason ?? "");
-  const conflictMatch = text.match(/该时间段\s*20\d{2}-\d{2}-\d{2}\s+(\d{2}:00-\d{2}:00).*已有个人预约订单/);
-
-  if (conflictMatch) {
-    return {
-      courtText: "*",
-      slot: conflictMatch[1]
-    };
+class SubmitRetryableError extends Error {
+  constructor(reason) {
+    super(`Submit should retry the same selection: ${reason}`);
+    this.name = "SubmitRetryableError";
+    this.reason = reason;
   }
-
-  const match = text.match(/场地(\d+)\s+20\d{2}-\d{2}-\d{2}\s+(\d{2}:00-\d{2}:00)/);
-
-  if (!match) {
-    return null;
-  }
-
-  return {
-    courtText: `场地${match[1]}`,
-    slot: match[2]
-  };
 }
 
-function rememberRejectedSelection(config, reason) {
-  const selection = submitRejectionSelection(reason) || config.lastSelectedSelection;
+class SubmitUnknownError extends Error {
+  constructor(reason) {
+    super(`Submit outcome is unknown: ${reason}`);
+    this.name = "SubmitUnknownError";
+    this.reason = reason;
+  }
+}
+
+function rememberRejectedSelection(config, reason, action = "reject-selection") {
+  const selection = rejectedSelectionForOutcome(
+    reason,
+    config.lastSelectedSelection,
+    action
+  );
 
   if (!selection) {
     return false;
@@ -129,6 +137,8 @@ async function waitForDate(page, config, options = {}) {
   const timeoutMs = Math.max(0, Number(options.timeoutMs ?? config.dateAppearWaitMs ?? 0));
   const pollMs = Math.max(50, Number(config.datePollIntervalMs ?? 200));
   const refreshMs = Math.max(pollMs, Number(config.dateRefreshIntervalMs ?? 1000));
+  const refreshEnabled = options.refresh ??
+    config.refreshWhileWaitingForDate !== false;
   const startedAt = Date.now();
   const deadline = startedAt + timeoutMs;
   let nextRefreshAt = startedAt;
@@ -148,7 +158,7 @@ async function waitForDate(page, config, options = {}) {
       return false;
     }
 
-    if (config.refreshWhileWaitingForDate !== false && Date.now() >= nextRefreshAt) {
+    if (refreshEnabled && Date.now() >= nextRefreshAt) {
       log(`Target date is not visible yet; refreshing venue page and retrying (${attempts}).`);
       await page.reload({
         timeout: config.timeouts.pageLoadMs,
@@ -165,14 +175,10 @@ async function waitForDate(page, config, options = {}) {
 }
 
 async function waitForDateWithoutRefresh(page, config, timeoutMs) {
-  const originalRefreshSetting = config.refreshWhileWaitingForDate;
-  config.refreshWhileWaitingForDate = false;
-
-  try {
-    return await waitForDate(page, config, { timeoutMs });
-  } finally {
-    config.refreshWhileWaitingForDate = originalRefreshSetting;
-  }
+  return waitForDate(page, config, {
+    refresh: false,
+    timeoutMs
+  });
 }
 
 async function visibleDateLabels(page) {
@@ -519,10 +525,17 @@ async function probeSportsSession(page) {
       const data = await response.json();
       const message = String(data?.msg ?? "");
 
-      if (data?.code === 401 || message.includes("登录超时") || message.includes("还未登录")) {
+      if (Number(data?.code) === 401 || message.includes("登录超时") || message.includes("还未登录")) {
         return {
           ok: false,
           reason: `sports preflight returned code=${data?.code ?? ""} msg=${message.slice(0, 80)}`
+        };
+      }
+
+      if (Number(data?.code) !== 0) {
+        return {
+          ok: false,
+          reason: `sports preflight returned unexpected code=${data?.code ?? ""} msg=${message.slice(0, 80)}`
         };
       }
 
@@ -870,13 +883,14 @@ async function queryReleaseProbeMetadata(page, config) {
     venueId
   });
 
-  if (result.redirected && result.url.includes("/login") ||
-      result.data?.code === 401 ||
-      String(result.data?.msg ?? "").includes("登录超时")) {
+  if (result.url.includes("/login") ||
+      Number(result.data?.code) === 401 ||
+      String(result.data?.msg ?? "").includes("登录超时") ||
+      String(result.data?.msg ?? "").includes("还未登录")) {
     throw new Error("Release API metadata request requires a fresh sports login.");
   }
 
-  if (result.data?.code !== 0 || !result.motion?.fieldTypeId) {
+  if (Number(result.data?.code) !== 0 || !result.motion?.fieldTypeId) {
     throw new Error(
       `Could not resolve ${config.sportName} API metadata for venue ${venueId} ` +
       `(code=${result.data?.code ?? "unknown"}, type=${result.contentType || "unknown"}).`
@@ -924,7 +938,7 @@ async function queryTargetDateRelease(requestContext, config, metadata, targetDa
   const response = {
     contentType,
     data,
-    redirected: false,
+    redirected: fetchResponse.url() !== url.toString(),
     status: fetchResponse.status(),
     url: fetchResponse.url()
   };
@@ -1010,35 +1024,6 @@ async function waitForTargetDateRelease(requestContext, config, metadata, contro
     `Release API did not expose ${targetDate} within ${timeoutMs}ms after ${attempts} probes. ` +
     `Last result: ${lastReason}.`
   );
-}
-
-async function probePageAtExactRelease(page, config, clockOffsetMs, control = {}) {
-  if (config.releaseExactPageProbeEnabled === false) {
-    return false;
-  }
-
-  await waitUntilClock(config.releaseTime, {
-    advanceLabel: "exact page probe lead",
-    advanceMs: 0,
-    clockOffsetMs
-  });
-
-  if (control.cancelled) {
-    return false;
-  }
-
-  log("Server release time reached; probing the target date with one exact-time page load.");
-  await reloadVenueAtRelease(page, config);
-  const waitMs = Math.max(100, Number(config.releaseExactPageWaitMs ?? 1200));
-  const selected = await waitForDateWithoutRefresh(page, config, waitMs);
-
-  if (selected) {
-    log("Exact-time page load exposed the target date before the independent API probe.");
-  } else {
-    log("Exact-time page load did not expose the target date; independent API polling continues.");
-  }
-
-  return selected;
 }
 
 async function synchronizeReleaseClock(config) {
@@ -1180,27 +1165,23 @@ async function visibleSubmitRejections(page) {
   return parseSubmitRejections(text);
 }
 
-async function readSubmitOutcome(page, ignoredRejections = [], confirmOrderState = null) {
-  const apiResult = confirmOrderState?.latest;
-
-  if (apiResult?.receivedAt > Number(confirmOrderState?.attemptStartedAt ?? 0)) {
-    if (apiResult.code === 0) {
-      return {
-        reason: `ConfirmOrder API returned code=0${apiResult.data ? ` order=${apiResult.data}` : ""}.`,
-        state: "success"
-      };
-    }
-
-    if (apiResult.code === 1002) {
-      return {
-        reason: `ConfirmOrder API requires captcha: ${apiResult.msg || "code=1002"}.`,
-        state: "captcha"
-      };
-    }
+async function readSubmitOutcome(page, ignoredRejections = [], attempt = null) {
+  if (attempt?.result) {
+    const classification = classifyConfirmOrderResponse(attempt.result);
+    const states = {
+      auth: "auth",
+      captcha: "captcha",
+      fatal: "fatal",
+      "reject-selection": "rejected",
+      "reject-time": "rejected",
+      "retry-same": "retry-same",
+      success: "success"
+    };
 
     return {
-      reason: `ConfirmOrder API returned code=${apiResult.code ?? "unknown"} msg=${apiResult.msg || "unknown"}.`,
-      state: "rejected"
+      action: classification.action,
+      reason: classification.reason,
+      state: states[classification.action] ?? "fatal"
     };
   }
 
@@ -1211,6 +1192,7 @@ async function readSubmitOutcome(page, ignoredRejections = [], confirmOrderState
 
   if (rejection) {
     return {
+      action: "reject-selection",
       reason: rejection,
       state: "rejected"
     };
@@ -1223,8 +1205,14 @@ async function readSubmitOutcome(page, ignoredRejections = [], confirmOrderState
     };
   }
 
-  if (/待支付|立即支付|订单详情|订单编号|订单号|支付订单|去支付|支付成功|下单成功|预约成功/.test(text) || /#\/Order|#\/paymentResult|#\/order/i.test(page.url())) {
+  const orderPageVisible =
+    /#\/Order|#\/paymentResult|#\/order/i.test(page.url()) ||
+    /(?:订单编号|订单号).*(?:待支付|立即支付|支付订单|去支付)/s.test(text) ||
+    /(?:支付成功|下单成功|预约成功)/.test(text);
+
+  if (orderPageVisible) {
     return {
+      action: "success",
       reason: "Order/payment state is visible.",
       state: "success"
     };
@@ -1236,105 +1224,39 @@ async function readSubmitOutcome(page, ignoredRejections = [], confirmOrderState
   };
 }
 
-async function waitForSubmitOutcome(page, config, ignoredRejections = [], confirmOrderState = null) {
+async function waitForSubmitOutcome(page, config, ignoredRejections = [], attempt = null) {
   const timeoutMs = Math.max(500, Number(config.postSubmitConfirmMs ?? 5000));
+  const graceMs = Math.max(0, Number(config.unknownSubmitGraceMs ?? 3000));
   const pollMs = Math.max(100, Number(config.submitOutcomePollMs ?? 200));
-  const deadline = Date.now() + timeoutMs;
+  let deadline = Date.now() + timeoutMs;
+  let graceStarted = false;
   let latest = {
     reason: "",
     state: "pending"
   };
 
   while (Date.now() < deadline) {
-    latest = await readSubmitOutcome(page, ignoredRejections, confirmOrderState);
+    latest = await readSubmitOutcome(page, ignoredRejections, attempt);
 
     if (latest.state !== "pending") {
       return latest;
     }
 
     await page.waitForTimeout(pollMs);
-  }
 
-  return latest;
-}
-
-async function triggerDirectConfirmOrder(page, config) {
-  const stateWaitMs = Math.max(0, Number(config.directSubmitStateWaitMs ?? 500));
-  const deadline = Date.now() + stateWaitMs;
-  let latest = {
-    reason: "booking Vue component was not found",
-    triggered: false
-  };
-
-  while (Date.now() <= deadline) {
-    latest = await page.evaluate(async () => {
-      const roots = [];
-      const seen = new Set();
-
-      for (const element of document.querySelectorAll("*")) {
-        if (element.__vue__ && !seen.has(element.__vue__)) {
-          roots.push(element.__vue__);
-          seen.add(element.__vue__);
-        }
-      }
-
-      const queue = [...roots];
-      let booking = null;
-
-      while (queue.length) {
-        const component = queue.shift();
-
-        if (
-          typeof component?.agreeTerms === "function" &&
-          Array.isArray(component?.buyLists) &&
-          component.buyLists.length
-        ) {
-          booking = component;
-          break;
-        }
-
-        for (const child of component?.$children ?? []) {
-          if (!seen.has(child)) {
-            seen.add(child);
-            queue.push(child);
-          }
-        }
-      }
-
-      if (!booking) {
-        return {
-          reason: "booking Vue component or selected buyLists is not ready",
-          triggered: false
-        };
-      }
-
-      booking.ischecked = true;
-
-      if (typeof booking.$nextTick === "function") {
-        await new Promise((resolve) => booking.$nextTick(resolve));
-      }
-
-      const spaces = booking.buyLists.map((item) => ({
-        field: item.subSitename ?? item.fieldName ?? "",
-        scheduleTime: item.scheduleTime ?? ""
-      }));
-      booking.agreeTerms();
-
-      return {
-        spaces,
-        triggered: true
-      };
-    }).catch((error) => ({
-      reason: error.message,
-      triggered: false
-    }));
-
-    if (latest.triggered) {
-      return latest;
-    }
-
-    if (Date.now() < deadline) {
-      await page.waitForTimeout(20);
+    if (
+      Date.now() >= deadline &&
+      !graceStarted &&
+      graceMs > 0 &&
+      attempt?.request &&
+      !attempt?.result
+    ) {
+      graceStarted = true;
+      deadline = Date.now() + graceMs;
+      log(
+        `ConfirmOrder request ${attempt.id} is still awaiting a response; ` +
+        `holding the selection for another ${graceMs}ms.`
+      );
     }
   }
 
@@ -1343,15 +1265,13 @@ async function triggerDirectConfirmOrder(page, config) {
 
 async function submitDirect(page, config) {
   const ignoredRejections = await visibleSubmitRejections(page);
-  const confirmOrderState = config.confirmOrderState;
-
-  if (confirmOrderState) {
-    confirmOrderState.attemptStartedAt = Date.now();
-  }
+  const tracker = config.confirmOrderTracker;
+  const attempt = tracker.begin(config.lastSelectedSelection);
 
   const result = await triggerDirectConfirmOrder(page, config);
 
   if (!result.triggered) {
+    tracker.abandon(attempt);
     log(`Direct ConfirmOrder was unavailable: ${result.reason}; falling back to dialog submission.`);
     return null;
   }
@@ -1365,28 +1285,14 @@ async function submitDirect(page, config) {
     page,
     config,
     ignoredRejections,
-    confirmOrderState
+    attempt
   );
 
   if (config.captureLiveScreenshots) {
     await screenshot(page, "after-direct-submit");
   }
 
-  if (outcome.state === "success") {
-    log(`Order submit confirmed: ${outcome.reason}`);
-    return true;
-  }
-
-  if (outcome.state === "captcha") {
-    throw new Error(outcome.reason);
-  }
-
-  config.lastSubmitRejection = outcome.reason;
-  throw new SubmitRejectedError(
-    outcome.state === "rejected"
-      ? outcome.reason
-      : `Order success was not confirmed after direct submit: ${outcome.reason}`
-  );
+  return handleSubmitOutcome(outcome, tracker, attempt);
 }
 
 async function submit(page, config) {
@@ -1394,11 +1300,8 @@ async function submit(page, config) {
   const captureLiveScreenshots = Boolean(config.captureLiveScreenshots);
   const submitStepDelayMs = Math.max(0, Number(config.submitStepDelayMs ?? 120));
   const ignoredRejections = await visibleSubmitRejections(page);
-  const confirmOrderState = config.confirmOrderState;
-
-  if (confirmOrderState) {
-    confirmOrderState.attemptStartedAt = Date.now();
-  }
+  const tracker = config.confirmOrderTracker;
+  const attempt = tracker.begin(config.lastSelectedSelection);
 
   if (ignoredRejections.length) {
     log(`Ignoring ${ignoredRejections.length} rejection message(s) left over from the previous attempt.`);
@@ -1414,28 +1317,13 @@ async function submit(page, config) {
         page,
         config,
         ignoredRejections,
-        confirmOrderState
+        attempt
       );
       if (config.dryRun || captureLiveScreenshots) {
         await screenshot(page, `after-submit-${step}`);
       }
 
-      if (outcome.state === "success") {
-        log(`Order submit confirmed: ${outcome.reason}`);
-        return true;
-      }
-
-      if (outcome.state === "rejected") {
-        config.lastSubmitRejection = outcome.reason;
-        throw new SubmitRejectedError(outcome.reason);
-      }
-
-      if (outcome.state === "captcha") {
-        throw new Error(outcome.reason);
-      }
-
-      config.lastSubmitRejection = outcome.reason;
-      throw new SubmitRejectedError(`Order success was not confirmed: ${outcome.reason}`);
+      return handleSubmitOutcome(outcome, tracker, attempt);
     }
 
     for (const text of config.confirmTexts ?? []) {
@@ -1449,24 +1337,14 @@ async function submit(page, config) {
         const outcome = await readSubmitOutcome(
           page,
           ignoredRejections,
-          confirmOrderState
+          attempt
         );
         if (config.dryRun || captureLiveScreenshots) {
           await screenshot(page, `after-submit-${step}`);
         }
 
-        if (outcome.state === "success") {
-          log(`Order submit confirmed: ${outcome.reason}`);
-          return true;
-        }
-
-        if (outcome.state === "rejected") {
-          config.lastSubmitRejection = outcome.reason;
-          throw new SubmitRejectedError(outcome.reason);
-        }
-
-        if (outcome.state === "captcha") {
-          throw new Error(outcome.reason);
+        if (outcome.state !== "pending") {
+          return handleSubmitOutcome(outcome, tracker, attempt);
         }
 
         break;
@@ -1476,7 +1354,46 @@ async function submit(page, config) {
     await sleep(config.retryDelayMs);
   }
 
-  throw new SubmitRejectedError("No order success state appeared after all submit steps.");
+  tracker.abandon(attempt);
+  throw new SubmitUnknownError("No ConfirmOrder request was produced after all submit steps.");
+}
+
+function handleSubmitOutcome(outcome, tracker, attempt) {
+  if (outcome.state === "success") {
+    tracker.abandon(attempt);
+    log(`Order submit confirmed: ${outcome.reason}`);
+    return true;
+  }
+
+  if (outcome.state === "rejected") {
+    tracker.abandon(attempt);
+    throw new SubmitRejectedError(outcome.reason, outcome.action);
+  }
+
+  if (outcome.state === "retry-same") {
+    tracker.abandon(attempt);
+    throw new SubmitRetryableError(outcome.reason);
+  }
+
+  if (outcome.state === "captcha") {
+    tracker.abandon(attempt);
+    throw new Error(outcome.reason);
+  }
+
+  if (outcome.state === "auth") {
+    tracker.abandon(attempt);
+    throw new Error(outcome.reason);
+  }
+
+  if (outcome.state === "fatal") {
+    tracker.abandon(attempt);
+    throw new Error(outcome.reason);
+  }
+
+  tracker.abandon(attempt);
+  throw new SubmitUnknownError(
+    `No authoritative ConfirmOrder response was received: ${outcome.reason}`
+  );
 }
 
 async function clearSelectedSeats(page, config) {
@@ -1633,8 +1550,12 @@ async function completeBooking(page, config) {
   const configuredAttemptLimit = Number(config.bookingSubmitAttempts ?? 0);
   const maxAttempts = configuredAttemptLimit > 0
     ? Math.max(1, configuredAttemptLimit)
-    : Number.POSITIVE_INFINITY;
+    : Math.max(1, Number(config.bookingSubmitSafetyLimit ?? 100));
   config.rejectedSelections = [];
+  log(
+    `Booking will keep selecting untested cells until none remain ` +
+    `(safety limit ${maxAttempts}).`
+  );
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     if (attempt > 1) {
@@ -1642,14 +1563,32 @@ async function completeBooking(page, config) {
       log(`Trying the next untested venue cell (${attempt}${limitText}).`);
     }
 
-    await prepareSelectedSlot(page, config, attempt);
+    try {
+      await prepareSelectedSlot(page, config, attempt);
+    } catch (error) {
+      if (
+        config.rejectedSelections.length &&
+        /Could not find any configured time slot/.test(error.message)
+      ) {
+        throw new Error(
+          `All selectable cells were exhausted after ${config.rejectedSelections.length} ` +
+          `authoritative server rejection(s). Last rejection: ${config.lastSubmitRejection}`
+        );
+      }
+
+      throw error;
+    }
 
     if (config.dryRun) {
       log("Dry run is enabled; stopping before submit.");
       return true;
     }
 
-    let illegalRequestRetried = false;
+    let sameSelectionRetries = 0;
+    const maxSameSelectionRetries = Math.max(
+      0,
+      Number(config.sameSelectionSubmitRetries ?? 2)
+    );
 
     try {
       while (true) {
@@ -1665,18 +1604,27 @@ async function completeBooking(page, config) {
           return await submit(page, config);
         } catch (error) {
           if (
-            error instanceof SubmitRejectedError &&
-            /code=500 msg=非法请求/.test(error.reason) &&
-            !illegalRequestRetried
+            error instanceof SubmitRetryableError &&
+            sameSelectionRetries < maxSameSelectionRetries
           ) {
-            illegalRequestRetried = true;
-            const retryDelayMs = Math.max(300, Number(config.illegalRequestRetryDelayMs ?? 900));
+            sameSelectionRetries += 1;
+            const retryDelayMs = /非法请求/.test(error.reason)
+              ? Math.max(100, Number(config.illegalRequestRetryDelayMs ?? 300))
+              : Math.max(100, Number(config.transientSubmitRetryDelayMs ?? 300));
             log(
-              `ConfirmOrder returned an illegal-request response; retrying the same selected cell ` +
-              `after ${retryDelayMs}ms before moving on.`
+              `ConfirmOrder did not conclusively reject the selected cell; retrying the same ` +
+              `selection after ${retryDelayMs}ms (${sameSelectionRetries}/${maxSameSelectionRetries}): ` +
+              `${error.reason}`
             );
             await page.waitForTimeout(retryDelayMs);
             continue;
+          }
+
+          if (error instanceof SubmitRetryableError) {
+            throw new Error(
+              `ConfirmOrder remained transient after ${maxSameSelectionRetries} same-selection retries: ` +
+              error.reason
+            );
           }
 
           throw error;
@@ -1687,7 +1635,12 @@ async function completeBooking(page, config) {
         throw error;
       }
 
-      const remembered = rememberRejectedSelection(config, error.reason);
+      config.lastSubmitRejection = error.reason;
+      const remembered = rememberRejectedSelection(
+        config,
+        error.reason,
+        error.action
+      );
       if (!remembered) {
         throw new Error(
           `Booking did not reach a success state, but the selected venue cell could not be identified: ${error.reason}`
@@ -1701,7 +1654,7 @@ async function completeBooking(page, config) {
 
       if (attempt >= maxAttempts) {
         throw new Error(
-          `Booking stopped after the configured ${maxAttempts} submit attempts without reaching an order success state.`
+          `Booking reached its ${maxAttempts}-attempt safety limit without reaching an order success state.`
         );
       }
 
@@ -1750,8 +1703,15 @@ if (config.blockSportsImages !== false) {
 
 await restoreBrowserState(context);
 
-context.on("page", (page) => {
-  page.on("dialog", async (dialog) => {
+const dialogHandledPages = new WeakSet();
+
+function attachDialogHandler(targetPage) {
+  if (dialogHandledPages.has(targetPage)) {
+    return;
+  }
+
+  dialogHandledPages.add(targetPage);
+  targetPage.on("dialog", async (dialog) => {
     log(`Dialog: ${dialog.message()}`);
     if (!config.dryRun && config.acceptDialogs) {
       await dialog.accept();
@@ -1759,15 +1719,15 @@ context.on("page", (page) => {
       await dialog.dismiss().catch(() => {});
     }
   });
-});
+}
+
+context.on("page", attachDialogHandler);
 
 const page = context.pages()[0] ?? await context.newPage();
 let authExpired = false;
 let authExpiredEvents = [];
-config.confirmOrderState = {
-  attemptStartedAt: 0,
-  latest: null
-};
+config.confirmOrderTracker = new ConfirmOrderTracker();
+attachDialogHandler(page);
 
 page.on("request", (request) => {
   if (!request.url().includes("/venue/personal/ConfirmOrder")) {
@@ -1776,8 +1736,10 @@ page.on("request", (request) => {
 
   const headers = request.headers();
   const body = request.postData() ?? "";
+  const attempt = config.confirmOrderTracker.attachRequest(request);
   log(
-    `ConfirmOrder API request: method=${request.method()} bodyLength=${body.length} ` +
+    `ConfirmOrder API request${attempt ? ` #${attempt.id}` : ""}: ` +
+    `method=${request.method()} bodyLength=${body.length} ` +
     `sid=${headers.sid ? `${headers.sid.length} chars` : "missing"} ` +
     `tim=${headers.tim ? `${headers.tim.length} chars` : "missing"} ` +
     `tid=${headers.tid ? `${headers.tid.length} chars` : "missing"} ` +
@@ -1809,14 +1771,6 @@ async function clearSportsSession(page) {
     await page.context().addCookies(keptCookies).catch(() => {});
   }
 }
-page.on("dialog", async (dialog) => {
-  log(`Dialog: ${dialog.message()}`);
-  if (!config.dryRun && config.acceptDialogs) {
-    await dialog.accept();
-  } else {
-    await dialog.dismiss().catch(() => {});
-  }
-});
 page.on("response", async (response) => {
   const url = response.url();
 
@@ -1834,20 +1788,29 @@ page.on("response", async (response) => {
     const data = await response.json();
 
     if (url.includes("/venue/personal/ConfirmOrder")) {
-      config.confirmOrderState.latest = {
+      const result = {
         code: data?.code,
         data: data?.data,
         msg: String(data?.msg ?? ""),
         receivedAt: Date.now()
       };
+      const attempt = config.confirmOrderTracker.resolveResponse(
+        response.request(),
+        result
+      );
       log(
-        `ConfirmOrder API response: code=${data?.code ?? "unknown"} ` +
+        `ConfirmOrder API response${attempt ? ` #${attempt.id}` : " (unmatched)"}: ` +
+        `code=${data?.code ?? "unknown"} ` +
         `msg=${String(data?.msg ?? "").slice(0, 160)} ` +
         `data=${data?.data ?? ""}`
       );
     }
 
-    if (data?.code === 401 || String(data?.msg ?? "").includes("登录超时")) {
+    if (
+      Number(data?.code) === 401 ||
+      String(data?.msg ?? "").includes("登录超时") ||
+      String(data?.msg ?? "").includes("还未登录")
+    ) {
       authExpired = true;
       const detail = `${url} code=${data?.code ?? ""} msg=${String(data?.msg ?? "").slice(0, 80)}`;
       authExpiredEvents.push(detail);
@@ -2001,7 +1964,7 @@ try {
 
   let waitedForReleaseMode = false;
   let dateAlreadySelected = false;
-  let releaseApiUsed = false;
+  let releaseProbeUsed = false;
 
   if (shouldWaitForRelease && config.preloadBeforeRelease !== false) {
     log("Venue page is preloaded; waiting on the venue details page before release.");
@@ -2029,6 +1992,7 @@ try {
     log("Final login verification passed; target venue is freshly preloaded.");
 
     let releaseProbeMetadata = null;
+    let releaseObserver = null;
 
     if (config.releaseApiPollEnabled !== false) {
       try {
@@ -2042,6 +2006,12 @@ try {
       }
     }
 
+    try {
+      releaseObserver = await createReleaseObserver(page, config);
+    } catch (error) {
+      log(`Independent observer browser could not be prepared: ${error.message}`);
+    }
+
     const releaseProbeLeadMs = releaseProbeMetadata
       ? Math.max(0, Number(config.releaseProbeLeadMs ?? 500))
       : 0;
@@ -2052,73 +2022,84 @@ try {
     });
     waitedForReleaseMode = true;
 
-    if (releaseProbeMetadata) {
-      releaseApiUsed = true;
+    if (releaseProbeMetadata || releaseObserver) {
+      releaseProbeUsed = true;
       const probeControl = {
         cancelled: false
       };
-      const apiWinner = waitForTargetDateRelease(
-        context.request,
-        config,
-        releaseProbeMetadata,
-        probeControl
-      ).then((result) => result
-        ? {
+      const probePromises = [];
+
+      if (releaseProbeMetadata) {
+        probePromises.push(
+          waitForTargetDateRelease(
+            context.request,
+            config,
+            releaseProbeMetadata,
+            probeControl
+          ).then((result) => ({
             result,
             source: "api"
-          }
-        : new Promise(() => {}));
-      const pageWinner = probePageAtExactRelease(
-        page,
-        config,
-        clockOffsetMs,
-        probeControl
-      ).then((selected) => selected
-        ? {
-            source: "page"
-          }
-        : new Promise(() => {}));
-      const winner = await Promise.race([
-        apiWinner,
-        pageWinner
-      ]);
-      probeControl.cancelled = true;
+          }))
+        );
+      }
 
-      if (winner.source === "page") {
-        dateAlreadySelected = true;
-      } else {
-        const reloadAttempts = Math.max(1, Number(config.releaseHydrationReloadAttempts ?? 2));
-        const hydrationWaitMs = Math.max(500, Number(config.releaseHydrationWaitMs ?? 3500));
+      if (releaseObserver) {
+        probePromises.push(
+          probeReleaseWithObserver(
+            releaseObserver.page,
+            config,
+            clockOffsetMs,
+            probeControl
+          )
+        );
+      }
 
-        for (let attempt = 1; attempt <= reloadAttempts; attempt += 1) {
-          log(`Target date is released; hydrating the venue page (${attempt}/${reloadAttempts}).`);
-          await reloadVenueAtRelease(page, config);
-          await refreshLoginIfNeeded(page, config, `release-api-refresh-${attempt}`);
+      let winner;
 
-          if (await recoverExpiredSportsSession(`release-api-refresh-${attempt}`)) {
-            if (config.venueName) {
-              await clickVenueByName(page, config);
-            } else {
-              await clickAnyVenue(page, config);
-            }
-          }
+      try {
+        winner = await Promise.any(probePromises);
+      } catch (error) {
+        const reasons = (error.errors ?? [error])
+          .map((item) => item?.message ?? String(item))
+          .join("; ");
+        throw new Error(`All release probes failed: ${reasons}`);
+      } finally {
+        probeControl.cancelled = true;
+        await releaseObserver?.browser.close().catch(() => {});
+      }
 
-          await assertAuthNotExpired(`release-api-refresh-${attempt}`);
-          await assertLoggedIn(page, config, `release-api-refresh-${attempt}`);
-          dateAlreadySelected = await waitForDateWithoutRefresh(page, config, hydrationWaitMs);
+      log(`Release signal won through ${winner.source}; the main booking browser is taking over.`);
+      const reloadAttempts = Math.max(1, Number(config.releaseHydrationReloadAttempts ?? 2));
+      const hydrationWaitMs = Math.max(500, Number(config.releaseHydrationWaitMs ?? 3500));
 
-          if (dateAlreadySelected) {
-            break;
+      for (let attempt = 1; attempt <= reloadAttempts; attempt += 1) {
+        log(`Hydrating the main venue page after release (${attempt}/${reloadAttempts}).`);
+        await reloadVenueAtRelease(page, config);
+        await refreshLoginIfNeeded(page, config, `release-probe-refresh-${attempt}`);
+
+        if (await recoverExpiredSportsSession(`release-probe-refresh-${attempt}`)) {
+          if (config.venueName) {
+            await clickVenueByName(page, config);
+          } else {
+            await clickAnyVenue(page, config);
           }
         }
 
-        if (!dateAlreadySelected) {
-          await screenshot(page, "release-api-date-hydration-failed");
-          throw new Error(
-            `Release API exposed ${targetDateIso(config.dateOffsetDays ?? 1)}, ` +
-            `but the venue page did not render that date after ${reloadAttempts} reload(s).`
-          );
+        await assertAuthNotExpired(`release-probe-refresh-${attempt}`);
+        await assertLoggedIn(page, config, `release-probe-refresh-${attempt}`);
+        dateAlreadySelected = await waitForDateWithoutRefresh(page, config, hydrationWaitMs);
+
+        if (dateAlreadySelected) {
+          break;
         }
+      }
+
+      if (!dateAlreadySelected) {
+        await screenshot(page, "release-probe-date-hydration-failed");
+        throw new Error(
+          `A release probe exposed ${targetDateIso(config.dateOffsetDays ?? 1)}, ` +
+          `but the main venue page did not render that date after ${reloadAttempts} reload(s).`
+        );
       }
     } else if (waited) {
       const pollBeforeRefreshMs = Math.max(0, Number(config.releasePollBeforeRefreshMs ?? 600));
@@ -2133,7 +2114,7 @@ try {
       }
     }
 
-    if (!releaseApiUsed && waited && !dateAlreadySelected && config.refreshAtRelease !== false) {
+    if (!releaseProbeUsed && waited && !dateAlreadySelected && config.refreshAtRelease !== false) {
       await reloadVenueAtRelease(page, config);
       await refreshLoginIfNeeded(page, config, "release-refresh");
       if (await recoverExpiredSportsSession("release-refresh")) {

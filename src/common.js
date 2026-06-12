@@ -2,6 +2,10 @@ import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  mergeConfigLayers,
+  resolveConfiguredDocument
+} from "./config-runtime.js";
 
 export const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 let runLogStream = null;
@@ -46,23 +50,37 @@ export function cliOption(name) {
   return inline ? inline.slice(prefix.length) : "";
 }
 
-export async function loadConfig() {
-  const configuredPath = process.env.BOOKING_CONFIG || cliOption("config");
+export async function loadConfig(options = {}) {
+  const configuredPath = options.configuredPath ??
+    process.env.BOOKING_CONFIG ??
+    cliOption("config");
   const filePath = configuredPath
     ? path.resolve(configuredPath)
     : resolveFromRoot("config.json");
+  const defaults = await readJson(resolveFromRoot("config.example.json"));
 
   try {
-    return {
-      ...(await readJson(resolveFromRoot("config.example.json"))),
-      ...(await readJson(filePath))
-    };
+    const document = await readJson(filePath);
+
+    if (!configuredPath) {
+      return mergeConfigLayers(defaults, document);
+    }
+
+    let globalConfig = {};
+
+    try {
+      globalConfig = await readJson(resolveFromRoot("config.json"));
+    } catch {
+      // Task configs still work from defaults when the GUI config is absent.
+    }
+
+    return resolveConfiguredDocument(defaults, globalConfig, document);
   } catch (error) {
     if (configuredPath) {
       throw error;
     }
 
-    return readJson(resolveFromRoot("config.example.json"));
+    return defaults;
   }
 }
 
@@ -116,13 +134,13 @@ export async function waitUntilClock(clockText, options = {}) {
   const clockOffsetMs = Number(options.clockOffsetMs ?? 0);
   const advanceMs = Math.max(0, Number(options.advanceMs ?? 0));
   const adjustedNowMs = Date.now() + clockOffsetMs;
+  const waitMs = target.getTime() - adjustedNowMs - advanceMs;
 
-  if (target.getTime() <= adjustedNowMs - advanceMs) {
-    log(`Release time ${clockText} has already passed today; continuing immediately.`);
+  if (waitMs <= 0) {
+    log(`Release time ${clockText} (including advance) has already passed today; continuing immediately.`);
     return false;
   }
 
-  const waitMs = target.getTime() - adjustedNowMs - advanceMs;
   const advanceLabel = String(options.advanceLabel ?? "advance");
   const timingDetails = [
     clockOffsetMs ? `clock offset ${clockOffsetMs >= 0 ? "+" : ""}${clockOffsetMs.toFixed(1)}ms` : "",
