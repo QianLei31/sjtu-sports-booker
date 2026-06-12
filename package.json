@@ -1,0 +1,22 @@
+{
+  "name": "sjtu-badminton-booker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "desktop": "electron src/electron-main.cjs",
+    "gui": "node src/gui.js",
+    "login": "node src/login.js",
+    "login:auto": "node src/login.js --auto",
+    "book": "node src/book.js",
+    "test": "node --test",
+    "schedule": "powershell -ExecutionPolicy Bypass -File scripts/register-task.ps1",
+    "unschedule": "powershell -ExecutionPolicy Bypass -File scripts/unregister-task.ps1"
+  },
+  "dependencies": {
+    "playwright": "^1.60.0"
+  },
+  "devDependencies": {
+    "electron": "^42.3.3"
+  }
+}

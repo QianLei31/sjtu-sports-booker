@@ -1,0 +1,110 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { chromium } from "playwright";
+import {
+  analyzeDateProbeResponse,
+  clickVisibleDateCandidate,
+  firstNewSubmitRejection,
+  parseSubmitRejections,
+  targetDateIso
+} from "../src/booking-runtime.js";
+
+test("clickVisibleDateCandidate selects the target tab without waiting", async () => {
+  const browser = await chromium.launch({ headless: true });
+  const page = await browser.newPage();
+
+  try {
+    await page.setContent(`
+      <div class="date-strip">
+        <div role="tab">06月12日 (周五)</div>
+        <div role="tab" onclick="window.clickedDate = this.textContent">06月13日 (周六)</div>
+      </div>
+    `);
+
+    const startedAt = Date.now();
+    const result = await clickVisibleDateCandidate(page, [
+      "06月13日",
+      "6月13日",
+      "2026-06-13"
+    ]);
+
+    assert.equal(result.clicked, true);
+    assert.equal(await page.evaluate(() => window.clickedDate), "06月13日 (周六)");
+    assert.ok(Date.now() - startedAt < 500);
+  } finally {
+    await browser.close();
+  }
+});
+
+test("clickVisibleDateCandidate returns immediately when the date is absent", async () => {
+  const browser = await chromium.launch({ headless: true });
+  const page = await browser.newPage();
+
+  try {
+    await page.setContent("<div role='tab'>06月12日 (周五)</div>");
+    const startedAt = Date.now();
+    const result = await clickVisibleDateCandidate(page, ["06月13日"]);
+
+    assert.equal(result.clicked, false);
+    assert.ok(Date.now() - startedAt < 500);
+  } finally {
+    await browser.close();
+  }
+});
+
+test("submit rejection parsing ignores stale messages and finds a new court", () => {
+  const stale = "场地2 2026-06-14 19:00-20:00 已被预定，请重新选择时段";
+  const fresh = "场地8 2026-06-14 19:00-20:00 已被预定，请重新选择时段";
+  const text = `${stale} ${fresh}`;
+
+  assert.deepEqual(parseSubmitRejections(text), [stale, fresh]);
+  assert.equal(firstNewSubmitRejection(text, [stale]), fresh);
+});
+
+test("submit rejection parsing detects the busy-server venue retry message", () => {
+  const message = "很抱歉，人太多了，换个场地再试试~~";
+
+  assert.deepEqual(parseSubmitRejections(message), [message]);
+  assert.equal(firstNewSubmitRejection(message), message);
+});
+
+test("date probe analyzer distinguishes release state from login expiry", () => {
+  const waiting = analyzeDateProbeResponse({
+    contentType: "application/json",
+    data: {
+      code: 0,
+      data: [
+        { date: "2026-06-17", dateId: "old" }
+      ]
+    },
+    redirected: false,
+    url: "https://sports.sjtu.edu.cn/manage/fieldDetail/queryFieldReserveSituationIsFull"
+  }, "2026-06-18");
+  const released = analyzeDateProbeResponse({
+    contentType: "application/json",
+    data: {
+      code: 0,
+      data: [
+        { date: "2026-06-18", dateId: "new" }
+      ]
+    },
+    redirected: false,
+    url: "https://sports.sjtu.edu.cn/manage/fieldDetail/queryFieldReserveSituationIsFull"
+  }, "2026-06-18");
+  const expired = analyzeDateProbeResponse({
+    contentType: "text/html",
+    data: null,
+    redirected: true,
+    url: "https://sports.sjtu.edu.cn/login"
+  }, "2026-06-18");
+
+  assert.equal(waiting.targetAvailable, false);
+  assert.equal(waiting.expired, false);
+  assert.equal(released.targetAvailable, true);
+  assert.equal(released.target.dateId, "new");
+  assert.equal(expired.expired, true);
+});
+
+test("targetDateIso uses local calendar days", () => {
+  assert.equal(targetDateIso(7, new Date(2026, 5, 11, 23, 59, 59)), "2026-06-18");
+});

@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>SJTU 场馆预约</title>
+    <link rel="stylesheet" href="/styles.css">
+  </head>
+  <body>
+    <main class="app-shell">
+      <section class="toolbar">
+        <div>
+          <h1>场馆预约配置</h1>
+          <p>本地工具 · 默认闵行校区 · 支持指定或任意场馆</p>
+        </div>
+        <div class="toolbar-actions">
+          <button id="saveBtn" class="primary" type="button">保存配置</button>
+          <button id="loginBtn" type="button">刷新登录态</button>
+        </div>
+      </section>
+
+      <section class="layout">
+        <form id="configForm" class="panel">
+          <div class="section-title">目标</div>
+          <div class="grid two">
+            <label>
+              项目/类型
+              <select name="sportName" id="sportName"></select>
+            </label>
+            <label>
+              校区
+              <select name="campusName" id="campusName"></select>
+            </label>
+          </div>
+
+          <div class="segmented" role="group" aria-label="场馆模式">
+            <label>
+              <input type="radio" name="venueMode" value="specific">
+              <span>指定场馆</span>
+            </label>
+            <label>
+              <input type="radio" name="venueMode" value="any">
+              <span>任意场馆</span>
+            </label>
+          </div>
+
+          <label id="venueField">
+            场馆
+            <select name="venueName" id="venueName"></select>
+          </label>
+
+          <div class="section-title">时间</div>
+          <div class="grid three">
+            <label>
+              放场时间
+              <input name="releaseTime" type="time" step="1">
+            </label>
+            <label>
+              预约天数
+              <input name="dateOffsetDays" type="number" min="0" max="14">
+            </label>
+            <label>
+              指定日期文本
+              <input name="dateText" placeholder="留空自动匹配">
+            </label>
+          </div>
+
+          <label>
+            目标时段
+            <div id="slotList" class="slot-list"></div>
+          </label>
+
+          <div class="grid two">
+            <label>
+              指定场地
+              <input name="courtText" placeholder="留空自动找第一个可选格">
+            </label>
+            <label>
+              每次扫描间隔(ms)
+              <input name="seatScanDelayMs" type="number" min="0" max="500">
+            </label>
+          </div>
+
+          <div class="section-title">抢场参数</div>
+          <div class="grid three">
+            <label>
+              扫描次数
+              <input name="seatScanAttempts" type="number" min="1" max="200">
+            </label>
+            <label>
+              日期后等待(ms)
+              <input name="postDateClickDelayMs" type="number" min="0" max="2000">
+            </label>
+            <label>
+              格子后等待(ms)
+              <input name="afterSeatClickDelayMs" type="number" min="0" max="2000">
+            </label>
+          </div>
+
+          <div class="toggles">
+            <label><input name="preloadBeforeRelease" type="checkbox">提前进场馆页等待</label>
+            <label><input name="refreshAtRelease" type="checkbox">到点刷新</label>
+            <label><input name="headless" type="checkbox">无窗口运行</label>
+            <label><input name="dryRun" type="checkbox">Dry-run 默认开启</label>
+          </div>
+        </form>
+
+        <aside class="panel side">
+          <div class="section-title">执行</div>
+          <div class="action-group">
+            <div class="group-label">立即执行</div>
+            <div class="actions">
+              <button id="dryRunBtn" class="primary" type="button">Dry-run 测试</button>
+              <button id="liveBtn" class="danger" type="button">立即正式下单</button>
+            </div>
+            <p class="hint">点击后会直接启动正式下单流程，不注册每日任务。</p>
+          </div>
+
+          <div class="action-group">
+            <div class="group-label">每日任务</div>
+            <label>
+              任务启动时间
+              <input form="configForm" name="taskStartTime" type="time" step="1">
+            </label>
+            <div class="actions">
+              <button id="twoMinuteTaskBtn" type="button">设为2分钟后</button>
+              <button id="scheduleBtn" type="button">注册每日任务</button>
+              <button id="unscheduleBtn" type="button">删除全部任务</button>
+            </div>
+            <p class="hint">放场时间用于页面内等待；任务启动时间用于 Windows 计划任务。</p>
+          </div>
+
+          <div class="task-panel">
+            <div class="task-header">
+              <div class="group-label">已有任务</div>
+              <button id="refreshTasksBtn" type="button">刷新</button>
+            </div>
+            <div id="taskList" class="task-list">加载中...</div>
+          </div>
+
+          <div class="status">
+            <span id="statusDot"></span>
+            <span id="statusText">未运行</span>
+          </div>
+
+          <pre id="logBox" class="log-box"></pre>
+        </aside>
+      </section>
+    </main>
+
+    <script src="/app.js"></script>
+  </body>
+</html>

@@ -1,0 +1,13 @@
+{
+  "sportName": "乒乓球",
+  "venueName": "南区体育馆",
+  "dateOffsetDays": 7,
+  "timeSlotText": "19:00-20:00",
+  "timeSlotTexts": [
+    "19:00-20:00",
+    "20:00-21:00",
+    "21:00-22:00"
+  ],
+  "courtText": "",
+  "dryRun": true
+}

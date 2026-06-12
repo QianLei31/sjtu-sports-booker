@@ -1,0 +1,2174 @@
+import { chromium } from "playwright";
+import {
+  clickVisibleText,
+  dateCandidates,
+  ensureDir,
+  fillSearchBox,
+  loadConfig,
+  log,
+  maybeClickVisibleText,
+  resolveFromRoot,
+  safeWaitForPage,
+  screenshot,
+  sleep,
+  waitUntilClock
+} from "./common.js";
+import { autoFillLogin, isCaptchaVisible } from "./login-form.js";
+import { restoreBrowserState, saveBrowserState } from "./storage.js";
+import {
+  analyzeDateProbeResponse,
+  clickVisibleDateCandidate,
+  firstNewSubmitRejection,
+  parseSubmitRejections,
+  targetDateIso
+} from "./booking-runtime.js";
+import { synchronizeClock } from "./time-sync.js";
+
+function hasFlag(name) {
+  return process.argv.includes(name);
+}
+
+function configuredTimeSlots(config) {
+  const slots = Array.isArray(config.timeSlotTexts)
+    ? config.timeSlotTexts.filter(Boolean)
+    : [];
+
+  if (config.timeSlotText && !slots.includes(config.timeSlotText)) {
+    slots.push(config.timeSlotText);
+  }
+
+  return slots;
+}
+
+function normalizeSlotStart(slot) {
+  const start = String(slot).split("-")[0].trim();
+  const match = /^(\d{1,2}):(\d{2})$/.exec(start);
+
+  if (!match) {
+    return start;
+  }
+
+  return `${String(Number(match[1])).padStart(2, "0")}:${match[2]}`;
+}
+
+class SubmitRejectedError extends Error {
+  constructor(reason) {
+    super(`Submit rejected: ${reason}`);
+    this.name = "SubmitRejectedError";
+    this.reason = reason;
+  }
+}
+
+function submitRejectionSelection(reason) {
+  const text = String(reason ?? "");
+  const conflictMatch = text.match(/该时间段\s*20\d{2}-\d{2}-\d{2}\s+(\d{2}:00-\d{2}:00).*已有个人预约订单/);
+
+  if (conflictMatch) {
+    return {
+      courtText: "*",
+      slot: conflictMatch[1]
+    };
+  }
+
+  const match = text.match(/场地(\d+)\s+20\d{2}-\d{2}-\d{2}\s+(\d{2}:00-\d{2}:00)/);
+
+  if (!match) {
+    return null;
+  }
+
+  return {
+    courtText: `场地${match[1]}`,
+    slot: match[2]
+  };
+}
+
+function rememberRejectedSelection(config, reason) {
+  const selection = submitRejectionSelection(reason) || config.lastSelectedSelection;
+
+  if (!selection) {
+    return false;
+  }
+
+  config.rejectedSelections ??= [];
+
+  if (!config.rejectedSelections.some((item) => item.slot === selection.slot && item.courtText === selection.courtText)) {
+    config.rejectedSelections.push(selection);
+  }
+
+  return true;
+}
+
+async function clickDate(page, config, options = {}) {
+  const logFailure = options.logFailure !== false;
+  const candidates = config.dateText
+    ? [config.dateText]
+    : dateCandidates(config.dateOffsetDays ?? 1);
+  const result = await clickVisibleDateCandidate(page, candidates);
+
+  if (result.clicked) {
+    log(`Clicked date ${result.text}.`);
+    return true;
+  }
+
+  await recordDateFailure(page, config);
+
+  if (logFailure) {
+    log(config.lastDateFailure);
+  }
+
+  return false;
+}
+
+async function recordDateFailure(page, config) {
+  const visibleDates = await visibleDateLabels(page);
+  const targetDates = dateCandidates(config.dateOffsetDays ?? 1);
+  config.lastDateFailure = `Target date is not visible. Target candidates: ${targetDates.join(", ")}. Visible dates: ${visibleDates.length ? visibleDates.join(", ") : "none"}.`;
+}
+
+async function waitForDate(page, config, options = {}) {
+  const timeoutMs = Math.max(0, Number(options.timeoutMs ?? config.dateAppearWaitMs ?? 0));
+  const pollMs = Math.max(50, Number(config.datePollIntervalMs ?? 200));
+  const refreshMs = Math.max(pollMs, Number(config.dateRefreshIntervalMs ?? 1000));
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
+  let nextRefreshAt = startedAt;
+  let attempts = 0;
+
+  while (true) {
+    attempts += 1;
+
+    if (await clickDate(page, config, { logFailure: false })) {
+      log(`Target date selected after ${attempts} date checks (${Date.now() - startedAt}ms).`);
+      return true;
+    }
+
+    if (Date.now() >= deadline) {
+      await recordDateFailure(page, config);
+      log(config.lastDateFailure);
+      return false;
+    }
+
+    if (config.refreshWhileWaitingForDate !== false && Date.now() >= nextRefreshAt) {
+      log(`Target date is not visible yet; refreshing venue page and retrying (${attempts}).`);
+      await page.reload({
+        timeout: config.timeouts.pageLoadMs,
+        waitUntil: "domcontentloaded"
+      }).catch(() => {});
+      await page.waitForSelector(".inner-seat, .leftUl li", {
+        timeout: config.timeouts.shortMs
+      }).catch(() => {});
+      nextRefreshAt = Date.now() + refreshMs;
+    } else {
+      await page.waitForTimeout(pollMs);
+    }
+  }
+}
+
+async function waitForDateWithoutRefresh(page, config, timeoutMs) {
+  const originalRefreshSetting = config.refreshWhileWaitingForDate;
+  config.refreshWhileWaitingForDate = false;
+
+  try {
+    return await waitForDate(page, config, { timeoutMs });
+  } finally {
+    config.refreshWhileWaitingForDate = originalRefreshSetting;
+  }
+}
+
+async function visibleDateLabels(page) {
+  return page.evaluate(() => {
+    const pattern = /\d{1,2}月\d{1,2}日(?:\s*\([^)]+\))?/;
+    const labels = [];
+    const seen = new Set();
+
+    for (const element of document.querySelectorAll("body *")) {
+      const text = (element.textContent || "").replace(/\s+/g, " ").trim();
+
+      if (!pattern.test(text) || text.length > 32) {
+        continue;
+      }
+
+      const rect = element.getBoundingClientRect();
+      const style = window.getComputedStyle(element);
+
+      if (!rect.width || !rect.height || style.display === "none" || style.visibility === "hidden") {
+        continue;
+      }
+
+      const label = text.match(pattern)?.[0] ?? text;
+
+      if (!seen.has(label)) {
+        labels.push(label);
+        seen.add(label);
+      }
+    }
+
+    return labels.slice(0, 14);
+  });
+}
+
+function summarizeScanFailures(result) {
+  return (result.results ?? [])
+    .map((item) => {
+      const counts = item.counts
+        ? `available=${item.counts.unselected ?? 0}, unavailable=${item.counts.bought ?? 0}, selected=${item.counts.selected ?? 0}, total=${item.counts.total ?? 0}`
+        : "no counts";
+      return `${item.slot}: ${item.reason} (${counts})`;
+    })
+    .join("; ");
+}
+
+async function scanAndClickTimeSlot(page, slots, config) {
+  const starts = slots.map((slot) => ({
+    raw: slot,
+    start: normalizeSlotStart(slot)
+  }));
+
+  const startedAt = Date.now();
+  const result = await page.evaluate(({ rejectedSelections, starts, courtText, seatSelectionStrategy }) => {
+    const rectOf = (element) => {
+      const rect = element.getBoundingClientRect();
+      return {
+        bottom: rect.bottom,
+        centerX: rect.left + rect.width / 2,
+        centerY: rect.top + rect.height / 2,
+        height: rect.height,
+        left: rect.left,
+        top: rect.top,
+        width: rect.width
+      };
+    };
+
+    const countClasses = (seats) => seats.reduce((counts, seat) => {
+      counts.total += 1;
+
+      if (seat.classList.contains("unselected-seat")) {
+        counts.unselected += 1;
+      } else if (seat.classList.contains("selected-seat")) {
+        counts.selected += 1;
+      } else if (seat.classList.contains("bought-seat")) {
+        counts.bought += 1;
+      } else {
+        counts.other += 1;
+      }
+
+      return counts;
+    }, {
+      bought: 0,
+      other: 0,
+      selected: 0,
+      total: 0,
+      unselected: 0
+    });
+    const rejectedKeys = new Set((rejectedSelections ?? [])
+      .map((selection) => `${selection.slot}|${selection.courtText}`));
+    const isRejectedSeat = (slotRaw, courtLabel, courtIndex) => {
+      const fallbackCourt = `场地${courtIndex + 1}`;
+      return rejectedKeys.has(`${slotRaw}|*`) ||
+        rejectedKeys.has(`${slotRaw}|${courtLabel}`) ||
+        rejectedKeys.has(`${slotRaw}|${fallbackCourt}`);
+    };
+
+    const timeRows = Array.from(document.querySelectorAll(".leftUl li"))
+      .map((element) => ({
+        element,
+        rect: rectOf(element),
+        text: element.textContent.trim()
+      }));
+    const courtLabels = Array.from(document.querySelectorAll(".topsiteStyle"))
+      .map((element) => element.textContent.trim());
+    const seats = Array.from(document.querySelectorAll(".inner-seat"))
+      .map((element) => ({
+        element,
+        rect: rectOf(element)
+      }));
+    const results = [];
+
+    for (const slot of starts) {
+      const row = timeRows.find((item) => item.text === slot.start);
+
+      if (!row) {
+        results.push({
+          counts: null,
+          reason: `time row ${slot.start} not found`,
+          slot: slot.raw
+        });
+        continue;
+      }
+
+      const rowSeats = seats
+        .filter((seat) => Math.abs(seat.rect.centerY - row.rect.centerY) <= Math.max(8, row.rect.height / 2))
+        .sort((a, b) => a.rect.centerX - b.rect.centerX);
+      const counts = countClasses(rowSeats.map((seat) => seat.element));
+
+      if (!rowSeats.length) {
+        results.push({
+          counts,
+          reason: `no seat cells aligned with ${slot.start}`,
+          slot: slot.raw
+        });
+        continue;
+      }
+
+      let candidateSeats = rowSeats;
+
+      if (courtText) {
+        const directIndex = courtLabels.findIndex((court) => court === courtText || court.includes(courtText) || courtText.includes(court));
+        const numberMatch = /(\d+)/.exec(courtText);
+        const numberIndex = numberMatch ? Number(numberMatch[1]) - 1 : -1;
+        const courtIndex = directIndex >= 0 ? directIndex : numberIndex;
+
+        if (courtIndex < 0 || courtIndex >= rowSeats.length) {
+          results.push({
+            counts,
+            reason: `court ${courtText} not found`,
+            slot: slot.raw
+          });
+          continue;
+        }
+
+        candidateSeats = [rowSeats[courtIndex]];
+      }
+
+      const availableSeats = candidateSeats.filter((seat) => {
+        if (!seat.element.classList.contains("unselected-seat")) {
+          return false;
+        }
+
+        const courtIndex = rowSeats.indexOf(seat);
+        const courtLabel = courtLabels[courtIndex] || `场地${courtIndex + 1}`;
+        return !isRejectedSeat(slot.raw, courtLabel, courtIndex);
+      });
+      const available = seatSelectionStrategy === "random" && availableSeats.length > 1
+        ? availableSeats[Math.floor(Math.random() * availableSeats.length)]
+        : availableSeats[0];
+
+      if (available) {
+        const courtIndex = rowSeats.indexOf(available);
+        available.element.click();
+        return {
+          clicked: true,
+          counts,
+          court: courtLabels[courtIndex] || `场地${courtIndex + 1}`,
+          results,
+          slot: slot.raw,
+          time: slot.start
+        };
+      }
+
+      if (candidateSeats.some((seat) => seat.element.classList.contains("unselected-seat"))) {
+        results.push({
+          counts,
+          reason: `selectable seats at ${slot.start} were skipped after server rejection`,
+          slot: slot.raw
+        });
+        continue;
+      }
+
+      results.push({
+        counts,
+        reason: `no selectable seat at ${slot.start}`,
+        slot: slot.raw
+      });
+    }
+
+    return {
+      clicked: false,
+      results
+    };
+  }, {
+    courtText: config.courtText,
+    rejectedSelections: config.rejectedSelections ?? [],
+    seatSelectionStrategy: config.seatSelectionStrategy ?? "random",
+    starts
+  });
+
+  return {
+    ...result,
+    scanMs: Date.now() - startedAt
+  };
+}
+
+async function clickTimeSlot(page, config) {
+  const slots = configuredTimeSlots(config);
+  const attempts = Math.max(1, Number(config.seatScanAttempts ?? 1));
+  const delayMs = Math.max(0, Number(config.seatScanDelayMs ?? 0));
+  let latestResult = { results: [] };
+
+  if (!slots.length) {
+    return false;
+  }
+
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    const result = await scanAndClickTimeSlot(page, slots, config);
+    latestResult = result;
+
+    if (result.clicked) {
+      log(`Selected ${result.time} ${result.court} on scan ${attempt}/${attempts} (${result.scanMs}ms).`);
+      config.lastSelectedSelection = {
+        courtText: result.court,
+        slot: result.slot
+      };
+      await page.waitForTimeout(Number(config.afterSeatClickDelayMs ?? 80));
+      return true;
+    }
+
+    if (attempt < attempts && delayMs) {
+      await page.waitForTimeout(delayMs);
+    }
+  }
+
+  const summary = summarizeScanFailures(latestResult);
+  log(`No selectable seat after ${attempts} scans. ${summary}`);
+  await screenshot(page, "time-slot-not-found");
+  throw new Error(`Could not find any configured time slot after ${attempts} scans: ${summary}`);
+
+  return false;
+}
+
+async function visibleLoginText(page, config) {
+  const loginTexts = [
+    config.loginButtonText,
+    "校内人员登录",
+    "校外人员登录",
+    "登录"
+  ].filter(Boolean);
+
+  for (const text of loginTexts) {
+    const visible = await page
+      .getByText(text, { exact: text === "登录" })
+      .first()
+      .isVisible()
+      .catch(() => false);
+
+    if (visible) {
+      return text;
+    }
+  }
+
+  return "";
+}
+
+async function assertLoggedIn(page, config, stage) {
+  const loginText = await visibleLoginText(page, config);
+
+  if (loginText) {
+    await screenshot(page, `login-required-${stage}`);
+    throw new Error(`Login is required (${loginText}). Click \`刷新登录态\` in the GUI before booking.`);
+  }
+}
+
+async function waitForLoginText(page, config, timeoutMs) {
+  const deadline = Date.now() + Math.max(0, Number(timeoutMs ?? 0));
+
+  while (Date.now() < deadline) {
+    const loginText = await visibleLoginText(page, config);
+
+    if (loginText) {
+      return loginText;
+    }
+
+    await page.waitForTimeout(100);
+  }
+
+  return visibleLoginText(page, config);
+}
+
+async function hasSportsToken(page) {
+  if (!page.url().startsWith("https://sports.sjtu.edu.cn/")) {
+    return false;
+  }
+
+  return page.evaluate(() => Boolean(sessionStorage.getItem("token"))).catch(() => false);
+}
+
+async function waitForSportsToken(page, timeoutMs) {
+  const deadline = Date.now() + Math.max(0, Number(timeoutMs ?? 0));
+
+  while (Date.now() < deadline) {
+    if (await hasSportsToken(page)) {
+      return true;
+    }
+
+    await page.waitForTimeout(100);
+  }
+
+  return hasSportsToken(page);
+}
+
+async function probeSportsSession(page) {
+  if (!page.url().startsWith("https://sports.sjtu.edu.cn/")) {
+    return {
+      ok: false,
+      reason: "not on sports origin"
+    };
+  }
+
+  if (!await hasSportsToken(page)) {
+    return {
+      ok: false,
+      reason: "missing sports session token"
+    };
+  }
+
+  return page.evaluate(async () => {
+    try {
+      const response = await fetch("/appointment/disabled/getAppintmentAndSysUserbyUser", {
+        method: "POST"
+      });
+      const data = await response.json();
+      const message = String(data?.msg ?? "");
+
+      if (data?.code === 401 || message.includes("登录超时") || message.includes("还未登录")) {
+        return {
+          ok: false,
+          reason: `sports preflight returned code=${data?.code ?? ""} msg=${message.slice(0, 80)}`
+        };
+      }
+
+      return {
+        ok: true,
+        reason: `sports preflight passed with code=${data?.code ?? ""}`
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        reason: `sports preflight request failed: ${error?.message ?? error}`
+      };
+    }
+  });
+}
+
+function sportsOrigin(config) {
+  return new URL(config.baseUrl).origin;
+}
+
+function jaccountAuthorizeUrl(config) {
+  const redirectUri = `${sportsOrigin(config)}/oauth2Login`;
+  const url = new URL("https://jaccount.sjtu.edu.cn/oauth2/authorize");
+
+  url.searchParams.set("response_type", "code");
+  url.searchParams.set("client_id", "mB5nKHqC00MusWAgnqSF");
+  url.searchParams.set("redirect_uri", redirectUri);
+
+  return url.toString();
+}
+
+async function refreshThroughJaccount(page, config, stage) {
+  const timeoutMs = Number(config.autoLoginWaitMs ?? 15000);
+  const deadline = Date.now() + timeoutMs;
+  let filledLogin = false;
+
+  log(`Opening SJTU SSO authorize flow at ${stage}.`);
+  await page.goto(jaccountAuthorizeUrl(config), {
+    timeout: config.timeouts.pageLoadMs,
+    waitUntil: "domcontentloaded"
+  });
+
+  while (Date.now() < deadline) {
+    await safeWaitForPage(page, config.timeouts.shortMs);
+
+    if (await hasSportsToken(page)) {
+      await saveBrowserState(page.context(), page);
+      log("Login state refreshed through SJTU SSO.");
+      return true;
+    }
+
+    if (await isCaptchaVisible(page)) {
+      await screenshot(page, `captcha-required-${stage}`);
+      throw new Error("Login requires captcha verification, so this booking task cannot continue unattended.");
+    }
+
+    if (!filledLogin && page.url().includes("jaccount.sjtu.edu.cn")) {
+      const result = await autoFillLogin(page);
+      filledLogin = result.filled;
+
+      if (result.captchaVisible) {
+        await screenshot(page, `captcha-required-${stage}`);
+        throw new Error("Login requires captcha verification, so this booking task cannot continue unattended.");
+      }
+    }
+
+    await page.waitForTimeout(200);
+  }
+
+  return false;
+}
+
+async function waitForAutoLogin(page, config, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+
+  while (Date.now() < deadline) {
+    await safeWaitForPage(page, config.timeouts.shortMs);
+
+    if (page.url().includes("sports.sjtu.edu.cn") && !await visibleLoginText(page, config) && !await isCaptchaVisible(page) && await hasSportsToken(page)) {
+      return true;
+    }
+
+    await page.waitForTimeout(500);
+  }
+
+  return false;
+}
+
+async function refreshLoginIfNeeded(page, config, stage, options = {}) {
+  const loginText = await waitForLoginText(page, config, options.waitForPromptMs ?? 0);
+
+  if (!loginText) {
+    return;
+  }
+
+  if (config.autoRefreshLoginBeforeBooking === false) {
+    await screenshot(page, `login-required-${stage}`);
+    throw new Error(`Login is required (${loginText}), and autoRefreshLoginBeforeBooking is disabled.`);
+  }
+
+  log(`Login is required at ${stage}; trying to refresh login state with saved credentials.`);
+
+  if (config.loginButtonText) {
+    await maybeClickVisibleText(page, config.loginButtonText, {
+      timeout: config.timeouts.shortMs,
+      exact: true,
+      label: "login button"
+    });
+    await safeWaitForPage(page, config.timeouts.pageLoadMs);
+  }
+
+  if (await hasSportsToken(page) && !await visibleLoginText(page, config)) {
+    await saveBrowserState(page.context(), page);
+    log("Login state refreshed through existing SSO session.");
+    return true;
+  }
+
+  const result = await autoFillLogin(page);
+
+  if (!result.filled) {
+    await screenshot(page, `login-autofill-failed-${stage}`);
+    throw new Error(`Login is required, but saved credentials could not be filled (${result.reason}).`);
+  }
+
+  if (result.captchaVisible) {
+    await screenshot(page, `captcha-required-${stage}`);
+    throw new Error("Login requires captcha verification, so this booking task cannot continue unattended. Refresh login state manually before the scheduled release time.");
+  }
+
+  if (!await waitForAutoLogin(page, config, Number(config.autoLoginWaitMs ?? 15000))) {
+    await screenshot(page, `login-auto-timeout-${stage}`);
+    throw new Error("Automatic login did not complete before timeout. Refresh login state manually before the scheduled release time.");
+  }
+
+  await saveBrowserState(page.context(), page);
+  log("Login state refreshed and saved.");
+  return true;
+}
+
+async function clickOptionalList(page, texts, config, label) {
+  for (const text of texts ?? []) {
+    if (!text) {
+      continue;
+    }
+
+    await maybeClickVisibleText(page, text, {
+      timeout: config.timeouts.shortMs,
+      exact: false,
+      label: `${label}: ${text}`
+    });
+  }
+}
+
+async function clickAnyVenue(page, config) {
+  const result = await page.evaluate(() => {
+    const visible = (element) => {
+      const rect = element.getBoundingClientRect();
+      const style = getComputedStyle(element);
+      return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && style.display !== "none";
+    };
+
+    const cards = Array.from(document.querySelectorAll(".cardUl .el-card.iscard, .cardUl li"));
+
+    for (const card of cards) {
+      if (!visible(card)) {
+        continue;
+      }
+
+      const title = card.querySelector("h3")?.textContent?.trim() || card.textContent.trim().split(/\s+/)[0] || "unknown venue";
+      card.click();
+      return { clicked: true, title };
+    }
+
+    return { clicked: false };
+  });
+
+  if (result.clicked) {
+    log(`Clicked first available venue ${result.title}.`);
+    await safeWaitForPage(page, config.timeouts.pageLoadMs);
+    return true;
+  }
+
+  await screenshot(page, "venue-not-found");
+  throw new Error("Could not find any visible venue card after filtering.");
+}
+
+async function queryVenueRow(page, config) {
+  const result = await page.evaluate(async ({ campusName, venueName }) => {
+    const body = new URLSearchParams();
+    body.set("venueName", venueName);
+    body.set("pageNum", "1");
+    body.set("pageSize", "50");
+    body.set("flag", "0");
+
+    const response = await fetch("/manage/venue/list", {
+      body,
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      method: "POST"
+    });
+    const data = await response.json();
+    const rows = Array.isArray(data.rows) ? data.rows : [];
+    const exact = rows.find((row) => row.venueName === venueName && (!campusName || row.campusName === campusName));
+    const fuzzy = rows.find((row) => row.venueName?.includes(venueName) && (!campusName || row.campusName === campusName));
+
+    return exact || fuzzy || null;
+  }, {
+    campusName: config.campusName,
+    venueName: config.venueName
+  });
+
+  return result;
+}
+
+async function clickVenueByName(page, config, options = {}) {
+  const venue = await queryVenueRow(page, config);
+
+  if (!venue?.venueId) {
+    await screenshot(page, "venue-not-found");
+    throw new Error(`Could not find venue ${config.venueName} from the venue API.`);
+  }
+
+  const isType = encodeURIComponent(config.sportName || "全部");
+  const detailsUrl = new URL(`#/apointmentDetails/1/${venue.venueId}/${isType}/0`, config.baseUrl).toString();
+  config.resolvedVenueId = venue.venueId;
+  log(`Opening venue details ${venue.venueName} (${venue.venueId}).`);
+  await page.goto(detailsUrl, {
+    timeout: config.timeouts.pageLoadMs,
+    waitUntil: "domcontentloaded"
+  });
+  if (!options.fast) {
+    await safeWaitForPage(page, config.timeouts.pageLoadMs);
+  }
+  await page.waitForSelector(".inner-seat, .leftUl li", {
+    timeout: options.timeoutMs ?? config.timeouts.actionMs
+  }).catch(() => {});
+  const hasVenueDetail = await page.evaluate(() => Boolean(
+    document.querySelector(".inner-seat, .leftUl li")
+  ));
+
+  if (!hasVenueDetail) {
+    await screenshot(page, "venue-detail-not-opened");
+    throw new Error(`Clicked venue ${config.venueName}, but the venue detail page did not open.`);
+  }
+
+  return true;
+}
+
+async function preloadVenueBeforeRelease(page, config) {
+  const timeoutMs = Math.max(500, Number(config.preReleaseVenueLoadMs ?? 3500));
+
+  if (!venueIdFromDetailsUrl(page.url())) {
+    if (config.venueName) {
+      await clickVenueByName(page, config, {
+        fast: true,
+        timeoutMs
+      });
+    } else {
+      await clickAnyVenue(page, config);
+    }
+    return;
+  }
+
+  log("Reloading the target venue with the fast pre-release path.");
+  await page.reload({
+    timeout: Math.max(timeoutMs, Number(config.releaseReloadTimeoutMs ?? 5000)),
+    waitUntil: "commit"
+  }).catch((error) => {
+    log(`Fast pre-release reload did not fully finish: ${error.message}`);
+  });
+  await page.waitForSelector(".inner-seat, .leftUl li", {
+    timeout: timeoutMs
+  }).catch(() => {});
+
+  if (!await hasSeatGrid(page)) {
+    if (config.venueName) {
+      await clickVenueByName(page, config, {
+        fast: true,
+        timeoutMs
+      });
+    } else {
+      throw new Error("Target venue grid did not appear during fast pre-release preload.");
+    }
+  }
+}
+
+function venueIdFromDetailsUrl(url) {
+  const match = String(url).match(/#\/apointmentDetails\/[^/]+\/([^/]+)/);
+  return match?.[1] ? decodeURIComponent(match[1]) : "";
+}
+
+async function queryReleaseProbeMetadata(page, config) {
+  const venueId = config.resolvedVenueId || venueIdFromDetailsUrl(page.url());
+
+  if (!venueId) {
+    throw new Error("Could not determine the venue ID for release API polling.");
+  }
+
+  const result = await page.evaluate(async ({ sportName, venueId }) => {
+    const body = new URLSearchParams();
+    body.set("id", venueId);
+    const response = await fetch("/manage/venue/queryVenueById", {
+      body,
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      method: "POST"
+    });
+    const contentType = response.headers.get("content-type") ?? "";
+    const text = await response.text();
+    let data = null;
+
+    if (contentType.includes("json")) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        // The caller reports the malformed response with its URL and type.
+      }
+    }
+
+    const motionTypes = Array.isArray(data?.data?.motionTypes)
+      ? data.data.motionTypes
+      : [];
+    const exact = motionTypes.find((item) => item?.name === sportName);
+    const fuzzy = motionTypes.find((item) => item?.name?.includes(sportName));
+    const motion = exact || fuzzy || motionTypes[0] || null;
+
+    return {
+      contentType,
+      data,
+      motion: motion
+        ? {
+            fieldTypeId: motion.id,
+            name: motion.name,
+            nowDate: motion.nowDate
+          }
+        : null,
+      redirected: response.redirected,
+      status: response.status,
+      url: response.url
+    };
+  }, {
+    sportName: config.sportName,
+    venueId
+  });
+
+  if (result.redirected && result.url.includes("/login") ||
+      result.data?.code === 401 ||
+      String(result.data?.msg ?? "").includes("登录超时")) {
+    throw new Error("Release API metadata request requires a fresh sports login.");
+  }
+
+  if (result.data?.code !== 0 || !result.motion?.fieldTypeId) {
+    throw new Error(
+      `Could not resolve ${config.sportName} API metadata for venue ${venueId} ` +
+      `(code=${result.data?.code ?? "unknown"}, type=${result.contentType || "unknown"}).`
+    );
+  }
+
+  return {
+    fieldTypeId: result.motion.fieldTypeId,
+    fieldTypeName: result.motion.name,
+    requestDate: targetDateIso(0),
+    serverNow: result.motion.nowDate,
+    venueId
+  };
+}
+
+async function queryTargetDateRelease(requestContext, config, metadata, targetDate) {
+  const origin = sportsOrigin(config);
+  const url = new URL("/manage/fieldDetail/queryFieldReserveSituationIsFull", origin);
+  url.searchParams.set("_", `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+  const fetchResponse = await requestContext.post(url.toString(), {
+    data: {
+      date: metadata.requestDate,
+      feildType: metadata.fieldTypeId,
+      id: metadata.venueId
+    },
+    headers: {
+      "Cache-Control": "no-cache",
+      "Content-Type": "application/json;charset=UTF-8",
+      Pragma: "no-cache"
+    },
+    timeout: 1500
+  });
+  const headers = fetchResponse.headers();
+  const contentType = headers["content-type"] ?? "";
+  const text = await fetchResponse.text();
+  let data = null;
+
+  if (contentType.includes("json")) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      // The analyzer below reports a non-usable response.
+    }
+  }
+  const response = {
+    contentType,
+    data,
+    redirected: false,
+    status: fetchResponse.status(),
+    url: fetchResponse.url()
+  };
+
+  return analyzeDateProbeResponse(response, targetDate);
+}
+
+async function waitForTargetDateRelease(requestContext, config, metadata, control = {}) {
+  const targetDate = targetDateIso(config.dateOffsetDays ?? 1);
+  const timeoutMs = Math.max(1000, Number(
+    config.releaseApiPollTimeoutMs ?? config.dateAppearWaitMs ?? 180000
+  ));
+  const pollMs = Math.max(20, Number(config.releaseApiPollIntervalMs ?? 60));
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
+  let attempts = 0;
+  let lastStatusAt = 0;
+  let lastReason = "no response yet";
+
+  log(
+    `Polling release API for ${targetDate} every ${pollMs}ms ` +
+    `(venue=${metadata.venueId}, fieldType=${metadata.fieldTypeName}).`
+  );
+
+  while (Date.now() < deadline) {
+    if (control.cancelled) {
+      return null;
+    }
+
+    attempts += 1;
+    const attemptStartedAt = Date.now();
+
+    try {
+      const result = await queryTargetDateRelease(
+        requestContext,
+        config,
+        metadata,
+        targetDate
+      );
+      lastReason = result.reason;
+
+      if (result.expired) {
+        throw new Error(`Sports login expired during release API polling: ${result.reason}.`);
+      }
+
+      if (result.targetAvailable) {
+        log(
+          `Release API exposed ${targetDate} after ${attempts} probes ` +
+          `(${Date.now() - startedAt}ms, dateId=${result.target?.dateId ?? "unknown"}).`
+        );
+        return result;
+      }
+
+      if (Date.now() - lastStatusAt >= 5000) {
+        const latestDate = result.dates?.at(-1) ?? "none";
+        log(
+          `Release API is waiting for ${targetDate}; latest visible date is ${latestDate} ` +
+          `(probe ${attempts}).`
+        );
+        lastStatusAt = Date.now();
+      }
+    } catch (error) {
+      lastReason = error.message;
+
+      if (lastReason.includes("login expired")) {
+        throw error;
+      }
+
+      if (Date.now() - lastStatusAt >= 5000) {
+        log(`Release API probe ${attempts} failed transiently: ${lastReason}`);
+        lastStatusAt = Date.now();
+      }
+    }
+
+    const remainingDelay = pollMs - (Date.now() - attemptStartedAt);
+
+    if (remainingDelay > 0) {
+      await sleep(remainingDelay);
+    }
+  }
+
+  throw new Error(
+    `Release API did not expose ${targetDate} within ${timeoutMs}ms after ${attempts} probes. ` +
+    `Last result: ${lastReason}.`
+  );
+}
+
+async function probePageAtExactRelease(page, config, clockOffsetMs, control = {}) {
+  if (config.releaseExactPageProbeEnabled === false) {
+    return false;
+  }
+
+  await waitUntilClock(config.releaseTime, {
+    advanceLabel: "exact page probe lead",
+    advanceMs: 0,
+    clockOffsetMs
+  });
+
+  if (control.cancelled) {
+    return false;
+  }
+
+  log("Server release time reached; probing the target date with one exact-time page load.");
+  await reloadVenueAtRelease(page, config);
+  const waitMs = Math.max(100, Number(config.releaseExactPageWaitMs ?? 1200));
+  const selected = await waitForDateWithoutRefresh(page, config, waitMs);
+
+  if (selected) {
+    log("Exact-time page load exposed the target date before the independent API probe.");
+  } else {
+    log("Exact-time page load did not expose the target date; independent API polling continues.");
+  }
+
+  return selected;
+}
+
+async function synchronizeReleaseClock(config) {
+  if (config.clockSyncEnabled === false) {
+    return 0;
+  }
+
+  const result = await synchronizeClock({
+    attempts: config.clockSyncAttempts,
+    hosts: config.clockSyncHosts,
+    timeoutMs: config.clockSyncTimeoutMs
+  });
+
+  if (!result.synchronized) {
+    log("NTP clock synchronization did not return a sample; using the local clock.");
+    return 0;
+  }
+
+  const fastest = [...result.samples]
+    .sort((a, b) => a.roundTripMs - b.roundTripMs)[0];
+  log(
+    `NTP clock offset is ${result.offsetMs >= 0 ? "+" : ""}${result.offsetMs.toFixed(1)}ms ` +
+    `(${result.samples.length} samples, fastest ${fastest.roundTripMs.toFixed(1)}ms via ${fastest.host}).`
+  );
+  return result.offsetMs;
+}
+
+async function clickDialogConfirm(page, config) {
+  const agreementClicked = await page.evaluate(() => {
+    const visible = (element) => {
+      const rect = element.getBoundingClientRect();
+      const style = getComputedStyle(element);
+      return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && style.display !== "none";
+    };
+
+    const dialog = Array.from(document.querySelectorAll(".el-dialog, .el-message-box, [role='dialog']"))
+      .find(visible);
+
+    if (!dialog || !dialog.textContent.includes("本人已认真阅读")) {
+      return false;
+    }
+
+    const checkbox = dialog.querySelector(".el-checkbox");
+    const input = dialog.querySelector("input[type='checkbox']");
+
+    if (input?.checked) {
+      return false;
+    }
+
+    if (checkbox instanceof HTMLElement) {
+      checkbox.click();
+      return true;
+    }
+
+    if (input instanceof HTMLElement) {
+      input.click();
+      return true;
+    }
+
+    return false;
+  });
+
+  if (agreementClicked) {
+    log("Accepted dialog agreement checkbox.");
+    await page.waitForFunction(() => {
+      const dialog = Array.from(
+        document.querySelectorAll(".el-dialog, .el-message-box, [role='dialog']")
+      ).find((element) => {
+        const rect = element.getBoundingClientRect();
+        const style = getComputedStyle(element);
+        return rect.width > 0 &&
+          rect.height > 0 &&
+          style.display !== "none" &&
+          style.visibility !== "hidden";
+      });
+      const input = dialog?.querySelector("input[type='checkbox']");
+      return Boolean(input?.checked);
+    }, {
+      timeout: Math.max(100, Number(config.agreementStateWaitMs ?? 500))
+    }).catch(() => {});
+    await page.waitForTimeout(Number(config.agreementClickDelayMs ?? 50));
+  }
+
+  const dialogConfirmTexts = [
+    "提交订单",
+    "确认下单",
+    "确认预约",
+    "确定",
+    "确认"
+  ];
+
+  for (const text of dialogConfirmTexts) {
+    const locator = page
+      .locator(".el-dialog:visible, .el-message-box:visible, [role='dialog']:visible")
+      .getByText(text, { exact: false });
+
+    if (await locator.count().catch(() => 0)) {
+      const button = locator.first();
+
+      if (await button.isVisible().catch(() => false)) {
+        await button.click({ timeout: config.timeouts.actionMs });
+        log(`Clicked dialog confirm ${text}.`);
+        return text;
+      }
+    }
+  }
+
+  return "";
+}
+
+async function waitForSubmitState(page, config) {
+  const timeout = Math.max(0, Number(config.submitStateWaitMs ?? 900));
+
+  if (!timeout) {
+    return;
+  }
+
+  await Promise.race([
+    page.locator(".el-dialog:visible, .el-message-box:visible, [role='dialog']:visible")
+      .first()
+      .waitFor({ state: "visible", timeout })
+      .catch(() => undefined),
+    page.getByText("订单详情", { exact: false })
+      .first()
+      .waitFor({ state: "visible", timeout })
+      .catch(() => undefined),
+    page.getByText("立即支付", { exact: false })
+      .first()
+      .waitFor({ state: "visible", timeout })
+      .catch(() => undefined),
+    page.waitForTimeout(timeout)
+  ]);
+}
+
+async function visibleSubmitRejections(page) {
+  const text = await page.locator("body").innerText({
+    timeout: 3000
+  }).catch(() => "");
+  return parseSubmitRejections(text);
+}
+
+async function readSubmitOutcome(page, ignoredRejections = [], confirmOrderState = null) {
+  const apiResult = confirmOrderState?.latest;
+
+  if (apiResult?.receivedAt > Number(confirmOrderState?.attemptStartedAt ?? 0)) {
+    if (apiResult.code === 0) {
+      return {
+        reason: `ConfirmOrder API returned code=0${apiResult.data ? ` order=${apiResult.data}` : ""}.`,
+        state: "success"
+      };
+    }
+
+    if (apiResult.code === 1002) {
+      return {
+        reason: `ConfirmOrder API requires captcha: ${apiResult.msg || "code=1002"}.`,
+        state: "captcha"
+      };
+    }
+
+    return {
+      reason: `ConfirmOrder API returned code=${apiResult.code ?? "unknown"} msg=${apiResult.msg || "unknown"}.`,
+      state: "rejected"
+    };
+  }
+
+  const text = await page.locator("body").innerText({
+    timeout: 3000
+  }).catch(() => "");
+  const rejection = firstNewSubmitRejection(text, ignoredRejections);
+
+  if (rejection) {
+    return {
+      reason: rejection,
+      state: "rejected"
+    };
+  }
+
+  if (/预订须知|提交订单|本人已认真阅读/.test(text) && await page.locator(".el-dialog:visible, .el-message-box:visible, [role='dialog']:visible").count().catch(() => 0)) {
+    return {
+      reason: "Booking agreement dialog is still open.",
+      state: "pending"
+    };
+  }
+
+  if (/待支付|立即支付|订单详情|订单编号|订单号|支付订单|去支付|支付成功|下单成功|预约成功/.test(text) || /#\/Order|#\/paymentResult|#\/order/i.test(page.url())) {
+    return {
+      reason: "Order/payment state is visible.",
+      state: "success"
+    };
+  }
+
+  return {
+    reason: "No order success or rejection text is visible yet.",
+    state: "pending"
+  };
+}
+
+async function waitForSubmitOutcome(page, config, ignoredRejections = [], confirmOrderState = null) {
+  const timeoutMs = Math.max(500, Number(config.postSubmitConfirmMs ?? 5000));
+  const pollMs = Math.max(100, Number(config.submitOutcomePollMs ?? 200));
+  const deadline = Date.now() + timeoutMs;
+  let latest = {
+    reason: "",
+    state: "pending"
+  };
+
+  while (Date.now() < deadline) {
+    latest = await readSubmitOutcome(page, ignoredRejections, confirmOrderState);
+
+    if (latest.state !== "pending") {
+      return latest;
+    }
+
+    await page.waitForTimeout(pollMs);
+  }
+
+  return latest;
+}
+
+async function triggerDirectConfirmOrder(page, config) {
+  const stateWaitMs = Math.max(0, Number(config.directSubmitStateWaitMs ?? 500));
+  const deadline = Date.now() + stateWaitMs;
+  let latest = {
+    reason: "booking Vue component was not found",
+    triggered: false
+  };
+
+  while (Date.now() <= deadline) {
+    latest = await page.evaluate(async () => {
+      const roots = [];
+      const seen = new Set();
+
+      for (const element of document.querySelectorAll("*")) {
+        if (element.__vue__ && !seen.has(element.__vue__)) {
+          roots.push(element.__vue__);
+          seen.add(element.__vue__);
+        }
+      }
+
+      const queue = [...roots];
+      let booking = null;
+
+      while (queue.length) {
+        const component = queue.shift();
+
+        if (
+          typeof component?.agreeTerms === "function" &&
+          Array.isArray(component?.buyLists) &&
+          component.buyLists.length
+        ) {
+          booking = component;
+          break;
+        }
+
+        for (const child of component?.$children ?? []) {
+          if (!seen.has(child)) {
+            seen.add(child);
+            queue.push(child);
+          }
+        }
+      }
+
+      if (!booking) {
+        return {
+          reason: "booking Vue component or selected buyLists is not ready",
+          triggered: false
+        };
+      }
+
+      booking.ischecked = true;
+
+      if (typeof booking.$nextTick === "function") {
+        await new Promise((resolve) => booking.$nextTick(resolve));
+      }
+
+      const spaces = booking.buyLists.map((item) => ({
+        field: item.subSitename ?? item.fieldName ?? "",
+        scheduleTime: item.scheduleTime ?? ""
+      }));
+      booking.agreeTerms();
+
+      return {
+        spaces,
+        triggered: true
+      };
+    }).catch((error) => ({
+      reason: error.message,
+      triggered: false
+    }));
+
+    if (latest.triggered) {
+      return latest;
+    }
+
+    if (Date.now() < deadline) {
+      await page.waitForTimeout(20);
+    }
+  }
+
+  return latest;
+}
+
+async function submitDirect(page, config) {
+  const ignoredRejections = await visibleSubmitRejections(page);
+  const confirmOrderState = config.confirmOrderState;
+
+  if (confirmOrderState) {
+    confirmOrderState.attemptStartedAt = Date.now();
+  }
+
+  const result = await triggerDirectConfirmOrder(page, config);
+
+  if (!result.triggered) {
+    log(`Direct ConfirmOrder was unavailable: ${result.reason}; falling back to dialog submission.`);
+    return null;
+  }
+
+  const selected = result.spaces
+    .map((space) => `${space.scheduleTime} ${space.field}`.trim())
+    .filter(Boolean)
+    .join(", ");
+  log(`Triggered the official ConfirmOrder method directly${selected ? ` for ${selected}` : ""}.`);
+  const outcome = await waitForSubmitOutcome(
+    page,
+    config,
+    ignoredRejections,
+    confirmOrderState
+  );
+
+  if (config.captureLiveScreenshots) {
+    await screenshot(page, "after-direct-submit");
+  }
+
+  if (outcome.state === "success") {
+    log(`Order submit confirmed: ${outcome.reason}`);
+    return true;
+  }
+
+  if (outcome.state === "captcha") {
+    throw new Error(outcome.reason);
+  }
+
+  config.lastSubmitRejection = outcome.reason;
+  throw new SubmitRejectedError(
+    outcome.state === "rejected"
+      ? outcome.reason
+      : `Order success was not confirmed after direct submit: ${outcome.reason}`
+  );
+}
+
+async function submit(page, config) {
+  const maxSteps = Number(config.maxSubmitSteps ?? 4);
+  const captureLiveScreenshots = Boolean(config.captureLiveScreenshots);
+  const submitStepDelayMs = Math.max(0, Number(config.submitStepDelayMs ?? 120));
+  const ignoredRejections = await visibleSubmitRejections(page);
+  const confirmOrderState = config.confirmOrderState;
+
+  if (confirmOrderState) {
+    confirmOrderState.attemptStartedAt = Date.now();
+  }
+
+  if (ignoredRejections.length) {
+    log(`Ignoring ${ignoredRejections.length} rejection message(s) left over from the previous attempt.`);
+  }
+
+  for (let step = 1; step <= maxSteps; step += 1) {
+    log(`Submit step ${step}/${maxSteps}.`);
+
+    const dialogClicked = await clickDialogConfirm(page, config);
+
+    if (dialogClicked) {
+      const outcome = await waitForSubmitOutcome(
+        page,
+        config,
+        ignoredRejections,
+        confirmOrderState
+      );
+      if (config.dryRun || captureLiveScreenshots) {
+        await screenshot(page, `after-submit-${step}`);
+      }
+
+      if (outcome.state === "success") {
+        log(`Order submit confirmed: ${outcome.reason}`);
+        return true;
+      }
+
+      if (outcome.state === "rejected") {
+        config.lastSubmitRejection = outcome.reason;
+        throw new SubmitRejectedError(outcome.reason);
+      }
+
+      if (outcome.state === "captcha") {
+        throw new Error(outcome.reason);
+      }
+
+      config.lastSubmitRejection = outcome.reason;
+      throw new SubmitRejectedError(`Order success was not confirmed: ${outcome.reason}`);
+    }
+
+    for (const text of config.confirmTexts ?? []) {
+      if (await maybeClickVisibleText(page, text, {
+        timeout: config.timeouts.shortMs,
+        exact: false,
+        label: `confirm ${text}`
+      })) {
+        await waitForSubmitState(page, config);
+        await page.waitForTimeout(submitStepDelayMs);
+        const outcome = await readSubmitOutcome(
+          page,
+          ignoredRejections,
+          confirmOrderState
+        );
+        if (config.dryRun || captureLiveScreenshots) {
+          await screenshot(page, `after-submit-${step}`);
+        }
+
+        if (outcome.state === "success") {
+          log(`Order submit confirmed: ${outcome.reason}`);
+          return true;
+        }
+
+        if (outcome.state === "rejected") {
+          config.lastSubmitRejection = outcome.reason;
+          throw new SubmitRejectedError(outcome.reason);
+        }
+
+        if (outcome.state === "captcha") {
+          throw new Error(outcome.reason);
+        }
+
+        break;
+      }
+    }
+
+    await sleep(config.retryDelayMs);
+  }
+
+  throw new SubmitRejectedError("No order success state appeared after all submit steps.");
+}
+
+async function clearSelectedSeats(page, config) {
+  const result = await page.evaluate(() => {
+    let closedDialogs = 0;
+
+    for (const dialog of document.querySelectorAll(".el-dialog, .el-message-box, [role='dialog']")) {
+      const rect = dialog.getBoundingClientRect();
+      const style = getComputedStyle(dialog);
+
+      if (!rect.width || !rect.height || style.display === "none" || style.visibility === "hidden") {
+        continue;
+      }
+
+      const close = dialog.querySelector(
+        ".el-dialog__close, .el-message-box__close, [aria-label='Close'], [aria-label='关闭']"
+      );
+
+      if (close instanceof HTMLElement) {
+        close.click();
+        closedDialogs += 1;
+      }
+    }
+
+    const selected = Array.from(document.querySelectorAll(".selected-seat"));
+
+    for (const seat of selected) {
+      if (seat instanceof HTMLElement) {
+        seat.click();
+      }
+    }
+
+    let removedMessages = 0;
+
+    for (const message of document.querySelectorAll(".el-message, .el-notification")) {
+      const text = message.textContent || "";
+
+      if (/人太多了|换个场地再试试|已被预定|重新选择时段/.test(text)) {
+        message.remove();
+        removedMessages += 1;
+      }
+    }
+
+    return {
+      cleared: selected.length,
+      closedDialogs,
+      removedMessages
+    };
+  }).catch(() => 0);
+  const cleared = Number(result?.cleared ?? result ?? 0);
+
+  if (cleared) {
+    log(`Cleared ${cleared} selected seat(s) before trying the next grid cell.`);
+  }
+
+  if (result?.removedMessages) {
+    log(`Cleared ${result.removedMessages} stale rejection message(s) before retry.`);
+  }
+
+  if (result?.closedDialogs) {
+    log(`Closed ${result.closedDialogs} residual submit dialog(s) before retry.`);
+  }
+
+  if (cleared || result?.removedMessages || result?.closedDialogs) {
+    await page.waitForTimeout(Number(config.reselectAfterRejectionDelayMs ?? 40));
+  }
+
+  return cleared;
+}
+
+async function hasSeatGrid(page) {
+  return page.evaluate(() => Boolean(
+    document.querySelector(".inner-seat") &&
+    document.querySelector(".leftUl li")
+  )).catch(() => false);
+}
+
+async function reloadVenueForReselect(page, config) {
+  if (config.fastReselectAfterRejection !== false && await hasSeatGrid(page)) {
+    await clearSelectedSeats(page, config);
+    return;
+  }
+
+  log("Refreshing venue page to reselect after server rejection.");
+  await page.reload({
+    timeout: config.timeouts.pageLoadMs,
+    waitUntil: config.retryReloadWaitUntil ?? "domcontentloaded"
+  }).catch(() => {});
+  await page.waitForSelector(".inner-seat, .leftUl li", {
+    timeout: Number(config.retryGridWaitMs ?? config.timeouts.actionMs)
+  }).catch(() => {});
+  await refreshLoginIfNeeded(page, config, "submit-retry-refresh");
+
+  if (await recoverExpiredSportsSession("submit-retry-refresh")) {
+    if (config.venueName) {
+      await clickVenueByName(page, config);
+    } else {
+      await clickAnyVenue(page, config);
+    }
+  }
+
+  await assertAuthNotExpired("submit-retry-refresh");
+  await assertLoggedIn(page, config, "submit-retry-refresh");
+
+  const retryDateWaitMs = Math.max(1000, Number(config.reselectDateWaitMs ?? 5000));
+
+  if (!await waitForDate(page, config, { timeoutMs: retryDateWaitMs })) {
+    await screenshot(page, "retry-date-not-found");
+    throw new Error(config.lastDateFailure || "Could not reselect the target date after submit rejection.");
+  }
+
+  await page.waitForTimeout(Number(config.postDateClickDelayMs ?? 300));
+}
+
+async function reloadVenueAtRelease(page, config) {
+  const waitUntil = config.releaseReloadWaitUntil ?? "commit";
+  const timeout = Number(config.releaseReloadTimeoutMs ?? config.timeouts.pageLoadMs);
+  const gridWaitMs = Number(config.releaseGridWaitMs ?? 1200);
+
+  log(`Release time reached; refreshing venue details page (waitUntil=${waitUntil}).`);
+  await page.reload({
+    timeout,
+    waitUntil
+  }).catch((error) => {
+    log(`Release refresh did not fully finish before continuing: ${error.message}`);
+  });
+
+  if (gridWaitMs > 0) {
+    await page.waitForSelector(".inner-seat, .leftUl li", {
+      timeout: gridWaitMs
+    }).catch(() => {});
+  }
+}
+
+async function prepareSelectedSlot(page, config, attempt) {
+  await clickTimeSlot(page, config);
+
+  if (config.courtText) {
+    await clickVisibleText(page, config.courtText, {
+      timeout: config.timeouts.actionMs,
+      exact: false,
+      label: `court ${config.courtText}`
+    });
+  }
+
+  await clickOptionalList(page, config.extraClickTexts, config, `extra click attempt ${attempt}`);
+
+  if (config.dryRun || config.captureLiveScreenshots) {
+    await screenshot(page, attempt === 1 ? "before-submit" : `before-submit-retry-${attempt}`);
+  }
+}
+
+async function completeBooking(page, config) {
+  const configuredAttemptLimit = Number(config.bookingSubmitAttempts ?? 0);
+  const maxAttempts = configuredAttemptLimit > 0
+    ? Math.max(1, configuredAttemptLimit)
+    : Number.POSITIVE_INFINITY;
+  config.rejectedSelections = [];
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    if (attempt > 1) {
+      const limitText = Number.isFinite(maxAttempts) ? `/${maxAttempts}` : "";
+      log(`Trying the next untested venue cell (${attempt}${limitText}).`);
+    }
+
+    await prepareSelectedSlot(page, config, attempt);
+
+    if (config.dryRun) {
+      log("Dry run is enabled; stopping before submit.");
+      return true;
+    }
+
+    let illegalRequestRetried = false;
+
+    try {
+      while (true) {
+        try {
+          if (config.directConfirmOrder !== false) {
+            const directResult = await submitDirect(page, config);
+
+            if (directResult !== null) {
+              return directResult;
+            }
+          }
+
+          return await submit(page, config);
+        } catch (error) {
+          if (
+            error instanceof SubmitRejectedError &&
+            /code=500 msg=非法请求/.test(error.reason) &&
+            !illegalRequestRetried
+          ) {
+            illegalRequestRetried = true;
+            const retryDelayMs = Math.max(300, Number(config.illegalRequestRetryDelayMs ?? 900));
+            log(
+              `ConfirmOrder returned an illegal-request response; retrying the same selected cell ` +
+              `after ${retryDelayMs}ms before moving on.`
+            );
+            await page.waitForTimeout(retryDelayMs);
+            continue;
+          }
+
+          throw error;
+        }
+      }
+    } catch (error) {
+      if (!(error instanceof SubmitRejectedError)) {
+        throw error;
+      }
+
+      const remembered = rememberRejectedSelection(config, error.reason);
+      if (!remembered) {
+        throw new Error(
+          `Booking did not reach a success state, but the selected venue cell could not be identified: ${error.reason}`
+        );
+      }
+
+      log(
+        `Booking did not reach an order success state: ${error.reason}; ` +
+        `skipping ${config.lastSelectedSelection.slot} ${config.lastSelectedSelection.courtText} and continuing.`
+      );
+
+      if (attempt >= maxAttempts) {
+        throw new Error(
+          `Booking stopped after the configured ${maxAttempts} submit attempts without reaching an order success state.`
+        );
+      }
+
+      await reloadVenueForReselect(page, config);
+    }
+  }
+
+  return false;
+}
+
+const config = await loadConfig();
+
+if (hasFlag("--live")) {
+  config.dryRun = false;
+}
+
+if (hasFlag("--dry-run")) {
+  config.dryRun = true;
+}
+
+if (hasFlag("--headed")) {
+  config.headless = false;
+}
+
+const shouldWaitForRelease = !hasFlag("--now");
+
+const profileDir = resolveFromRoot(config.profileDir);
+await ensureDir(profileDir);
+
+const context = await chromium.launchPersistentContext(profileDir, {
+  headless: Boolean(config.headless),
+  locale: "zh-CN",
+  viewport: { width: 1440, height: 950 }
+});
+
+if (config.blockSportsImages !== false) {
+  await context.route("https://sports.sjtu.edu.cn/**/*", (route) => {
+    if (route.request().resourceType() === "image") {
+      void route.abort();
+      return;
+    }
+
+    void route.continue();
+  });
+}
+
+await restoreBrowserState(context);
+
+context.on("page", (page) => {
+  page.on("dialog", async (dialog) => {
+    log(`Dialog: ${dialog.message()}`);
+    if (!config.dryRun && config.acceptDialogs) {
+      await dialog.accept();
+    } else {
+      await dialog.dismiss().catch(() => {});
+    }
+  });
+});
+
+const page = context.pages()[0] ?? await context.newPage();
+let authExpired = false;
+let authExpiredEvents = [];
+config.confirmOrderState = {
+  attemptStartedAt: 0,
+  latest: null
+};
+
+page.on("request", (request) => {
+  if (!request.url().includes("/venue/personal/ConfirmOrder")) {
+    return;
+  }
+
+  const headers = request.headers();
+  const body = request.postData() ?? "";
+  log(
+    `ConfirmOrder API request: method=${request.method()} bodyLength=${body.length} ` +
+    `sid=${headers.sid ? `${headers.sid.length} chars` : "missing"} ` +
+    `tim=${headers.tim ? `${headers.tim.length} chars` : "missing"} ` +
+    `tid=${headers.tid ? `${headers.tid.length} chars` : "missing"} ` +
+    `contentType=${headers["content-type"] ?? "missing"}`
+  );
+});
+
+function summarizeAuthExpiredEvents() {
+  return authExpiredEvents.slice(-3).join("; ") || "sports API returned an expired-login response";
+}
+
+function resetAuthExpired() {
+  authExpired = false;
+  authExpiredEvents = [];
+}
+
+async function clearSportsSession(page) {
+  await page.evaluate(() => {
+    sessionStorage.clear();
+    localStorage.removeItem("ruleTarget");
+  }).catch(() => {});
+
+  const cookies = await page.context().cookies().catch(() => []);
+  const keptCookies = cookies.filter((cookie) => !cookie.domain.replace(/^\./, "").endsWith("sports.sjtu.edu.cn"));
+
+  await page.context().clearCookies().catch(() => {});
+
+  if (keptCookies.length) {
+    await page.context().addCookies(keptCookies).catch(() => {});
+  }
+}
+page.on("dialog", async (dialog) => {
+  log(`Dialog: ${dialog.message()}`);
+  if (!config.dryRun && config.acceptDialogs) {
+    await dialog.accept();
+  } else {
+    await dialog.dismiss().catch(() => {});
+  }
+});
+page.on("response", async (response) => {
+  const url = response.url();
+
+  if (!url.startsWith("https://sports.sjtu.edu.cn/")) {
+    return;
+  }
+
+  const contentType = response.headers()["content-type"] ?? "";
+
+  if (!contentType.includes("json")) {
+    return;
+  }
+
+  try {
+    const data = await response.json();
+
+    if (url.includes("/venue/personal/ConfirmOrder")) {
+      config.confirmOrderState.latest = {
+        code: data?.code,
+        data: data?.data,
+        msg: String(data?.msg ?? ""),
+        receivedAt: Date.now()
+      };
+      log(
+        `ConfirmOrder API response: code=${data?.code ?? "unknown"} ` +
+        `msg=${String(data?.msg ?? "").slice(0, 160)} ` +
+        `data=${data?.data ?? ""}`
+      );
+    }
+
+    if (data?.code === 401 || String(data?.msg ?? "").includes("登录超时")) {
+      authExpired = true;
+      const detail = `${url} code=${data?.code ?? ""} msg=${String(data?.msg ?? "").slice(0, 80)}`;
+      authExpiredEvents.push(detail);
+      log(`Detected expired sports session: ${detail}`);
+    }
+  } catch {
+    // Response bodies are best-effort diagnostics here.
+  }
+});
+
+async function assertAuthNotExpired(stage) {
+  if (!authExpired) {
+    return;
+  }
+
+  await screenshot(page, `login-expired-${stage}`);
+  throw new Error(`Login state expired (${summarizeAuthExpiredEvents()}). Click \`登录态\` in the GUI, finish SJTU login again, then retry.`);
+}
+
+async function refreshSportsSession(stage, reason, options = {}) {
+  if (config.autoRefreshLoginBeforeBooking === false) {
+    throw new Error(`Login state expired (${reason}), and autoRefreshLoginBeforeBooking is disabled.`);
+  }
+
+  if (options.screenshot !== false) {
+    await screenshot(page, `login-expired-${stage}`);
+  }
+
+  log(`Sports session expired at ${stage}: ${reason}. Clearing stale sports session and refreshing login.`);
+  resetAuthExpired();
+  await clearSportsSession(page);
+  await page.goto(config.baseUrl, {
+    timeout: config.timeouts.pageLoadMs,
+    waitUntil: "domcontentloaded"
+  });
+  await safeWaitForPage(page, config.timeouts.pageLoadMs);
+  const refreshedByPrompt = await refreshLoginIfNeeded(page, config, `${stage}-expired`, {
+    waitForPromptMs: Number(config.loginPromptWaitMs ?? 5000)
+  });
+
+  const tokenWaitMs = refreshedByPrompt
+    ? Number(config.autoLoginWaitMs ?? 15000)
+    : Number(config.postSessionClearTokenWaitMs ?? 1000);
+
+  if (!await waitForSportsToken(page, tokenWaitMs)) {
+    log("No sports token appeared after the normal login refresh; trying the SJTU SSO authorize flow.");
+    if (!await refreshThroughJaccount(page, config, `${stage}-sso`)) {
+      await screenshot(page, `login-refresh-no-token-${stage}`);
+      throw new Error("Login refresh did not produce a valid sports session token.");
+    }
+  }
+
+  await assertLoggedIn(page, config, `${stage}-expired`);
+  await saveBrowserState(page.context(), page);
+  log("Sports session refreshed after API expiry.");
+  return true;
+}
+
+async function recoverExpiredSportsSession(stage) {
+  if (!authExpired) {
+    return false;
+  }
+
+  return refreshSportsSession(stage, summarizeAuthExpiredEvents());
+}
+
+async function ensureSportsSessionReady(stage) {
+  log(`Checking sports login state before ${stage}.`);
+  const probe = await probeSportsSession(page);
+
+  if (!authExpired && probe.ok) {
+    log(`Sports login preflight passed before ${stage}: ${probe.reason}.`);
+    return true;
+  }
+
+  const reason = authExpired
+    ? summarizeAuthExpiredEvents()
+    : probe.reason;
+
+  await refreshSportsSession(`preflight-${stage}`, reason, {
+    screenshot: Boolean(authExpired)
+  });
+
+  resetAuthExpired();
+  const verification = await probeSportsSession(page);
+
+  if (authExpired || !verification.ok) {
+    await screenshot(page, `login-preflight-failed-${stage}`);
+    throw new Error(`Sports login preflight failed before ${stage}: ${authExpired ? summarizeAuthExpiredEvents() : verification.reason}`);
+  }
+
+  log(`Sports login preflight passed after refresh before ${stage}: ${verification.reason}.`);
+  return true;
+}
+
+try {
+  log(`Opening ${config.baseUrl}`);
+  await page.goto(config.baseUrl, { waitUntil: "domcontentloaded", timeout: config.timeouts.pageLoadMs });
+  await safeWaitForPage(page, config.timeouts.pageLoadMs);
+
+  await refreshLoginIfNeeded(page, config, "home");
+  await assertLoggedIn(page, config, "home");
+  await ensureSportsSessionReady("venue preload");
+
+  if (config.dryRun || config.captureLiveScreenshots) {
+    await screenshot(page, "start");
+  }
+
+  if (!await maybeClickVisibleText(page, config.sportName, {
+    timeout: config.timeouts.shortMs,
+    exact: true,
+    label: `sport ${config.sportName}`
+  })) {
+    await fillSearchBox(page, config.sportName, config.timeouts.actionMs);
+    await safeWaitForPage(page, config.timeouts.actionMs);
+    await clickVisibleText(page, config.sportName, {
+      timeout: config.timeouts.actionMs,
+      exact: true,
+      label: `sport ${config.sportName}`
+    });
+  }
+
+  await safeWaitForPage(page, config.timeouts.pageLoadMs);
+
+  const timeSlots = configuredTimeSlots(config);
+
+  if (config.campusName) {
+    await maybeClickVisibleText(page, config.campusName, {
+      timeout: config.timeouts.shortMs,
+      exact: true,
+      label: `campus ${config.campusName}`
+    });
+    await safeWaitForPage(page, config.timeouts.actionMs);
+  }
+
+  if (config.venueName) {
+    await clickVenueByName(page, config);
+    if (await recoverExpiredSportsSession("venue")) {
+      await clickVenueByName(page, config);
+    }
+    await assertAuthNotExpired("venue");
+    await assertLoggedIn(page, config, "venue");
+  } else {
+    await clickAnyVenue(page, config);
+    if (await recoverExpiredSportsSession("venue-any")) {
+      await clickAnyVenue(page, config);
+    }
+    await assertAuthNotExpired("venue-any");
+    await assertLoggedIn(page, config, "venue-any");
+  }
+
+  let waitedForReleaseMode = false;
+  let dateAlreadySelected = false;
+  let releaseApiUsed = false;
+
+  if (shouldWaitForRelease && config.preloadBeforeRelease !== false) {
+    log("Venue page is preloaded; waiting on the venue details page before release.");
+    if (config.dryRun || config.captureLiveScreenshots) {
+      await screenshot(page, "preloaded-before-release");
+    }
+    const clockOffsetMs = await synchronizeReleaseClock(config);
+    const preReleaseAuthCheckMs = Math.max(
+      Number(config.releaseProbeLeadMs ?? 500) + 1000,
+      Number(config.preReleaseAuthCheckMs ?? 15000)
+    );
+
+    await waitUntilClock(config.releaseTime, {
+      advanceLabel: "final auth check lead",
+      advanceMs: preReleaseAuthCheckMs,
+      clockOffsetMs
+    });
+    log(`Running final login verification ${preReleaseAuthCheckMs}ms before release.`);
+    await ensureSportsSessionReady("final pre-release verification");
+
+    await preloadVenueBeforeRelease(page, config);
+
+    await assertAuthNotExpired("final-pre-release-venue");
+    await assertLoggedIn(page, config, "final-pre-release-venue");
+    log("Final login verification passed; target venue is freshly preloaded.");
+
+    let releaseProbeMetadata = null;
+
+    if (config.releaseApiPollEnabled !== false) {
+      try {
+        releaseProbeMetadata = await queryReleaseProbeMetadata(page, config);
+        log(
+          `Release API probe is ready for ${releaseProbeMetadata.fieldTypeName}; ` +
+          `venue server time reported ${releaseProbeMetadata.serverNow ?? "unknown"}.`
+        );
+      } catch (error) {
+        log(`Release API probe setup failed; falling back to page refresh mode: ${error.message}`);
+      }
+    }
+
+    const releaseProbeLeadMs = releaseProbeMetadata
+      ? Math.max(0, Number(config.releaseProbeLeadMs ?? 500))
+      : 0;
+    const waited = await waitUntilClock(config.releaseTime, {
+      advanceLabel: "release API probe lead",
+      advanceMs: releaseProbeLeadMs,
+      clockOffsetMs
+    });
+    waitedForReleaseMode = true;
+
+    if (releaseProbeMetadata) {
+      releaseApiUsed = true;
+      const probeControl = {
+        cancelled: false
+      };
+      const apiWinner = waitForTargetDateRelease(
+        context.request,
+        config,
+        releaseProbeMetadata,
+        probeControl
+      ).then((result) => result
+        ? {
+            result,
+            source: "api"
+          }
+        : new Promise(() => {}));
+      const pageWinner = probePageAtExactRelease(
+        page,
+        config,
+        clockOffsetMs,
+        probeControl
+      ).then((selected) => selected
+        ? {
+            source: "page"
+          }
+        : new Promise(() => {}));
+      const winner = await Promise.race([
+        apiWinner,
+        pageWinner
+      ]);
+      probeControl.cancelled = true;
+
+      if (winner.source === "page") {
+        dateAlreadySelected = true;
+      } else {
+        const reloadAttempts = Math.max(1, Number(config.releaseHydrationReloadAttempts ?? 2));
+        const hydrationWaitMs = Math.max(500, Number(config.releaseHydrationWaitMs ?? 3500));
+
+        for (let attempt = 1; attempt <= reloadAttempts; attempt += 1) {
+          log(`Target date is released; hydrating the venue page (${attempt}/${reloadAttempts}).`);
+          await reloadVenueAtRelease(page, config);
+          await refreshLoginIfNeeded(page, config, `release-api-refresh-${attempt}`);
+
+          if (await recoverExpiredSportsSession(`release-api-refresh-${attempt}`)) {
+            if (config.venueName) {
+              await clickVenueByName(page, config);
+            } else {
+              await clickAnyVenue(page, config);
+            }
+          }
+
+          await assertAuthNotExpired(`release-api-refresh-${attempt}`);
+          await assertLoggedIn(page, config, `release-api-refresh-${attempt}`);
+          dateAlreadySelected = await waitForDateWithoutRefresh(page, config, hydrationWaitMs);
+
+          if (dateAlreadySelected) {
+            break;
+          }
+        }
+
+        if (!dateAlreadySelected) {
+          await screenshot(page, "release-api-date-hydration-failed");
+          throw new Error(
+            `Release API exposed ${targetDateIso(config.dateOffsetDays ?? 1)}, ` +
+            `but the venue page did not render that date after ${reloadAttempts} reload(s).`
+          );
+        }
+      }
+    } else if (waited) {
+      const pollBeforeRefreshMs = Math.max(0, Number(config.releasePollBeforeRefreshMs ?? 600));
+
+      if (pollBeforeRefreshMs > 0) {
+        log(`Release time reached; polling current page for target date before refreshing (${pollBeforeRefreshMs}ms).`);
+        dateAlreadySelected = await waitForDateWithoutRefresh(page, config, pollBeforeRefreshMs);
+
+        if (dateAlreadySelected) {
+          log("Target date appeared on the current page without release refresh.");
+        }
+      }
+    }
+
+    if (!releaseApiUsed && waited && !dateAlreadySelected && config.refreshAtRelease !== false) {
+      await reloadVenueAtRelease(page, config);
+      await refreshLoginIfNeeded(page, config, "release-refresh");
+      if (await recoverExpiredSportsSession("release-refresh")) {
+        if (config.venueName) {
+          await clickVenueByName(page, config);
+        } else {
+          await clickAnyVenue(page, config);
+        }
+      }
+      await assertAuthNotExpired("release-refresh");
+      await assertLoggedIn(page, config, "release-refresh");
+    }
+  } else if (shouldWaitForRelease) {
+    const clockOffsetMs = await synchronizeReleaseClock(config);
+    await waitUntilClock(config.releaseTime, { clockOffsetMs });
+    waitedForReleaseMode = true;
+  }
+
+  const dateAppearWaitMs = waitedForReleaseMode
+    ? Number(config.dateAppearWaitMs ?? 180000)
+    : Number(config.nowDateAppearWaitMs ?? 10000);
+
+  if (!dateAlreadySelected && !await waitForDate(page, config, { timeoutMs: dateAppearWaitMs })) {
+    await screenshot(page, "date-not-found");
+    throw new Error(config.lastDateFailure || "Could not select the target date. Set dateText manually or check dateOffsetDays.");
+  }
+  await page.waitForTimeout(Number(config.postDateClickDelayMs ?? 300));
+  if (!await completeBooking(page, config)) {
+    await screenshot(page, "submit-not-found");
+    throw new Error("Could not find any confirm button. Update confirmTexts in config.json.");
+  }
+} catch (error) {
+  log(`Failed: ${error.message}`);
+  await screenshot(page, "failed");
+  process.exitCode = 1;
+} finally {
+  await context.close();
+}

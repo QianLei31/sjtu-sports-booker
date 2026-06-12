@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Mock jAccount Captcha</title>
+    <style>
+      body {
+        color: #202833;
+        font-family: Arial, "Microsoft YaHei", sans-serif;
+        margin: 40px;
+      }
+
+      form {
+        border: 1px solid #d9e0e7;
+        border-radius: 8px;
+        max-width: 360px;
+        padding: 20px;
+      }
+
+      label {
+        display: block;
+        font-size: 14px;
+        margin-bottom: 14px;
+      }
+
+      input {
+        box-sizing: border-box;
+        display: block;
+        margin-top: 6px;
+        padding: 8px 10px;
+        width: 100%;
+      }
+
+      #captcha-img {
+        align-items: center;
+        background: #edf3f8;
+        border: 1px solid #c8d2de;
+        display: flex;
+        height: 40px;
+        justify-content: center;
+        margin-bottom: 8px;
+        width: 110px;
+      }
+    </style>
+  </head>
+  <body>
+    <form id="login-form">
+      <label>
+        账号
+        <input id="input-login-user" autocomplete="username">
+      </label>
+      <label>
+        密码
+        <input id="input-login-pass" type="password" autocomplete="current-password">
+      </label>
+      <label id="captcha-box">
+        验证码
+        <span id="captcha-img">ABCD</span>
+        <input id="input-login-captcha" placeholder="请输入验证码">
+      </label>
+      <div id="operate-buttons">
+        <button id="submit-button" type="submit">登录</button>
+      </div>
+    </form>
+
+    <script>
+      window.__SJTU_DUMMY_CAPTCHA__ = true;
+    </script>
+    <script src="/dummy-captcha.user.js"></script>
+  </body>
+</html>
