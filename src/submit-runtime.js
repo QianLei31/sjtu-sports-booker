@@ -59,6 +59,18 @@ export class ConfirmOrderTracker {
     return attempt;
   }
 
+  markRequestFailed(request, failure) {
+    const attempt = this.requestAttempts.get(request);
+
+    if (!attempt || attempt.settled) {
+      return null;
+    }
+
+    attempt.requestFailure = String(failure ?? "request failed");
+    attempt.requestFailedAt = Date.now();
+    return attempt;
+  }
+
   abandon(attempt) {
     if (!attempt || attempt.settled) {
       return;

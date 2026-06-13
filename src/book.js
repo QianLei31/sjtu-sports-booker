@@ -28,6 +28,7 @@ import {
   classifyConfirmOrderResponse,
   ConfirmOrderTracker
 } from "./submit-runtime.js";
+import { findMatchingPersonalOrder } from "./order-reconciliation.js";
 import {
   createReleaseObserver,
   probeReleaseWithObserver
@@ -1263,17 +1264,97 @@ async function readSubmitOutcome(page, ignoredRejections = [], attempt = null) {
   }
 
   return {
-    reason: "No order success or rejection text is visible yet.",
+    reason: attempt?.requestFailure
+      ? `ConfirmOrder request failed in the browser: ${attempt.requestFailure}.`
+      : "No order success or rejection text is visible yet.",
     state: "pending"
   };
 }
 
+function expectedPersonalOrder(config, attempt) {
+  return {
+    attemptStartedAt: attempt?.startedAt,
+    clockSkewMs: Number(config.orderReconcileClockSkewMs ?? 10000),
+    courtText: attempt?.selection?.courtText,
+    slot: attempt?.selection?.slot,
+    sportName: config.sportName,
+    targetDate: targetDateIso(config.dateOffsetDays ?? 1),
+    venueName: config.venueName
+  };
+}
+
+async function queryMatchingPersonalOrder(page, config, attempt) {
+  if (config.orderReconcileEnabled === false || !attempt?.selection) {
+    return null;
+  }
+
+  const pageSize = Math.max(5, Number(config.orderReconcilePageSize ?? 20));
+  const result = await page.evaluate(async ({ pageSize }) => {
+    try {
+      const response = await fetch(
+        `/venue/personal/personalOrderlist?pageNo=1&pageSize=${pageSize}`,
+        { cache: "no-store" }
+      );
+      const data = await response.json();
+      return {
+        data,
+        status: response.status,
+        url: response.url
+      };
+    } catch (error) {
+      return {
+        error: error?.message ?? String(error)
+      };
+    }
+  }, { pageSize }).catch((error) => ({
+    error: error.message
+  }));
+
+  if (result.error) {
+    log(`Order reconciliation query failed: ${result.error}`);
+    return null;
+  }
+
+  const message = String(result.data?.msg ?? "");
+
+  if (
+    Number(result.data?.code) === 401 ||
+    message.includes("登录超时") ||
+    message.includes("还未登录")
+  ) {
+    log(`Order reconciliation requires login: code=${result.data?.code ?? ""} msg=${message}`);
+    return null;
+  }
+
+  const order = findMatchingPersonalOrder(
+    result.data,
+    expectedPersonalOrder(config, attempt)
+  );
+
+  if (!order) {
+    return null;
+  }
+
+  await page.evaluate((orderId) => {
+    if (orderId) {
+      sessionStorage.setItem("newOrderDetailsId", orderId);
+    }
+  }, order.pOrderid).catch(() => {});
+
+  return order;
+}
+
 async function waitForSubmitOutcome(page, config, ignoredRejections = [], attempt = null) {
-  const timeoutMs = Math.max(500, Number(config.postSubmitConfirmMs ?? 5000));
-  const graceMs = Math.max(0, Number(config.unknownSubmitGraceMs ?? 3000));
+  const timeoutMs = Math.max(500, Number(config.postSubmitConfirmMs ?? 25000));
+  const graceMs = Math.max(0, Number(config.unknownSubmitGraceMs ?? 5000));
   const pollMs = Math.max(100, Number(config.submitOutcomePollMs ?? 200));
+  const reconcilePollMs = Math.max(250, Number(config.orderReconcilePollMs ?? 1000));
+  const reconcileStartMs = Math.max(0, Number(config.orderReconcileStartMs ?? 2000));
   let deadline = Date.now() + timeoutMs;
   let graceStarted = false;
+  let nextReconcileAt = attempt?.startedAt
+    ? attempt.startedAt + reconcileStartMs
+    : Number.POSITIVE_INFINITY;
   let latest = {
     reason: "",
     state: "pending"
@@ -1284,6 +1365,22 @@ async function waitForSubmitOutcome(page, config, ignoredRejections = [], attemp
 
     if (latest.state !== "pending") {
       return latest;
+    }
+
+    if (Date.now() >= nextReconcileAt) {
+      const order = await queryMatchingPersonalOrder(page, config, attempt);
+      nextReconcileAt = Date.now() + reconcilePollMs;
+
+      if (order) {
+        return {
+          action: "success",
+          order,
+          reason:
+            `Personal order list confirmed order ${order.pOrderid} ` +
+            `state=${order.orderstateid} created=${order.ordercreatement}.`,
+          state: "success"
+        };
+      }
     }
 
     await page.waitForTimeout(pollMs);
@@ -1834,6 +1931,19 @@ page.on("request", (request) => {
     `tim=${headers.tim ? `${headers.tim.length} chars` : "missing"} ` +
     `tid=${headers.tid ? `${headers.tid.length} chars` : "missing"} ` +
     `contentType=${headers["content-type"] ?? "missing"} ${timing}`
+  );
+});
+
+page.on("requestfailed", (request) => {
+  if (!request.url().includes("/venue/personal/ConfirmOrder")) {
+    return;
+  }
+
+  const failure = request.failure()?.errorText ?? "unknown network failure";
+  const attempt = config.confirmOrderTracker.markRequestFailed(request, failure);
+  log(
+    `ConfirmOrder API request${attempt ? ` #${attempt.id}` : " (unmatched)"} ` +
+    `failed in the browser: ${failure}`
   );
 });
 

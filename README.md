@@ -76,8 +76,10 @@ http://127.0.0.1:4317/mock-jaccount.html
 - `afterSeatClickDelayMs`: 选中格子后进入下单步骤前的短等待，默认 `0` 毫秒
 - `submitStepDelayMs`: 下单步骤间的短等待，默认 `120` 毫秒；弹窗/订单页出现会提前继续
 - `submitStateWaitMs`: 等“预订须知”弹窗或订单页出现的上限，默认 `900` 毫秒
-- `postSubmitConfirmMs`: 点“提交订单”后等待待支付/订单状态或服务器拒绝提示的最长时间，默认 `6000` 毫秒
-- `unknownSubmitGraceMs`: 已发出下单请求但响应未到时额外保留当前选择的时间，默认 `3000` 毫秒
+- `postSubmitConfirmMs`: 点“提交订单”后等待待支付/订单状态或服务器拒绝提示的最长时间，默认 `25000` 毫秒；高峰期服务器可能十几秒后才创建订单
+- `unknownSubmitGraceMs`: 已发出下单请求但响应未到时额外保留当前选择的时间，默认 `5000` 毫秒
+- `orderReconcileEnabled`: 默认 `true`；提交后同时查询“我的订单”，即使 `ConfirmOrder` 响应延迟或被浏览器取消，也能按日期、项目、场馆、场地和时段确认真实结果
+- `orderReconcilePollMs`: 提交后查询“我的订单”的间隔，默认 `1000` 毫秒
 - `bookingSubmitAttempts`: 大于 `0` 时限制尝试格子数；默认 `0` 表示持续尝试未测格子，直到无格可选
 - `bookingSubmitSafetyLimit`: `bookingSubmitAttempts` 为 `0` 时的防死循环上限，默认 `100`
 - `sameSelectionSubmitRetries`: 对“非法请求”等瞬时响应重试同一个格子的次数，默认 `2`

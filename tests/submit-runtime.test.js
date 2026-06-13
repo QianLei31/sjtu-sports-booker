@@ -36,6 +36,18 @@ test("late responses from an abandoned attempt cannot settle a new attempt", () 
   assert.equal(tracker.activeAttempt, newAttempt);
 });
 
+test("request failures remain reconcilable instead of settling the attempt", () => {
+  const tracker = new ConfirmOrderTracker();
+  const request = {};
+  const attempt = tracker.begin();
+  tracker.attachRequest(request);
+
+  assert.equal(tracker.markRequestFailed(request, "net::ERR_ABORTED"), attempt);
+  assert.equal(attempt.requestFailure, "net::ERR_ABORTED");
+  assert.equal(attempt.settled, false);
+  assert.equal(tracker.activeAttempt, attempt);
+});
+
 test("ConfirmOrder response classification separates retry and rejection scopes", () => {
   assert.equal(classifyConfirmOrderResponse({
     code: 500,
