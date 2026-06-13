@@ -81,7 +81,8 @@ http://127.0.0.1:4317/mock-jaccount.html
 - `bookingSubmitAttempts`: 大于 `0` 时限制尝试格子数；默认 `0` 表示持续尝试未测格子，直到无格可选
 - `bookingSubmitSafetyLimit`: `bookingSubmitAttempts` 为 `0` 时的防死循环上限，默认 `100`
 - `sameSelectionSubmitRetries`: 对“非法请求”等瞬时响应重试同一个格子的次数，默认 `2`
-- `agreementClickDelayMs`: 条款勾选后的兜底等待，默认 `50` 毫秒；正常路径优先直接调用官网组件的下单方法
+- `submitPrerequisiteWaitMs`: 等待官网条款接口 `/venue/moreSetting/getOne` 完成的上限，默认 `1000` 毫秒；未完成时不会发送无效订单
+- `agreementClickDelayMs`: 条款勾选后等待官网状态稳定的时间，默认 `300` 毫秒
 - `postSubmitSettleMs`: 最后提交订单后的收尾等待，默认 `1000` 毫秒
 - `captureLiveScreenshots`: 默认 `false`，正式抢场时不在关键路径截图；dry-run 仍会截图
 - `autoRefreshLoginBeforeBooking`: 默认 `true`，预约脚本启动后如果发现已经登出，会自动点登录并填写本地凭据；如果页面要求验证码，会保存截图并明确失败，不会继续抢场
@@ -151,5 +152,7 @@ npm run unschedule
 也可以在 GUI 的“已有任务”里管理：`禁用` 会临时停掉任务但保留配置，`启用` 会恢复，`删除` 会从 Windows 计划任务里移除；`删除全部任务` 会移除这个工具创建的所有任务和对应配置快照。
 
 每次下单都按对应的 Playwright Request 对象关联官网 `ConfirmOrder` 响应。只有 `code=0` 或明确的订单/支付页面才算成功；明确“已被预定”才会跳过格子；结果未知时会保留当前选择并停止，避免因误判而重复下单。
+
+下单默认走官网完整的“立即下单 -> 获取条款 -> 勾选条款 -> 提交订单”流程。`directConfirmOrder` 默认关闭，因为直接调用 Vue 的 `agreeTerms()` 会跳过官网条款接口，实际会被服务器判为“非法请求”。开发诊断可运行 `npm run book -- --live --now --diagnostic-submit`，它会走完整 UI 流程但在本地拦截最终 `ConfirmOrder`，不会产生真实订单。
 
 正式启用前建议先 dry run 一次，并确认学校预约规则允许这类自动化。验证码自动识别不在当前实现中，若 jAccount 要求验证码，任务会截图并明确失败。

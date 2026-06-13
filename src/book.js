@@ -415,6 +415,7 @@ async function clickTimeSlot(page, config) {
         courtText: result.court,
         slot: result.slot
       };
+      config.lastSeatSelectedAt = Date.now();
       await page.waitForTimeout(Number(config.afterSeatClickDelayMs ?? 80));
       return true;
     }
@@ -1052,6 +1053,48 @@ async function synchronizeReleaseClock(config) {
 }
 
 async function clickDialogConfirm(page, config) {
+  const hasAgreementDialog = await page.evaluate(() => {
+    const visible = (element) => {
+      const rect = element.getBoundingClientRect();
+      const style = getComputedStyle(element);
+      return rect.width > 0 &&
+        rect.height > 0 &&
+        style.visibility !== "hidden" &&
+        style.display !== "none";
+    };
+
+    return Array.from(
+      document.querySelectorAll(".el-dialog, .el-message-box, [role='dialog']")
+    ).some((element) =>
+      visible(element) &&
+      element.textContent.includes("本人已认真阅读")
+    );
+  }).catch(() => false);
+
+  if (!hasAgreementDialog) {
+    return "";
+  }
+
+  const prerequisiteWaitMs = Math.max(
+    100,
+    Number(config.submitPrerequisiteWaitMs ?? 1000)
+  );
+  const prerequisiteDeadline = Date.now() + prerequisiteWaitMs;
+
+  while (
+    !config.submitPrerequisiteCompletedAt &&
+    Date.now() < prerequisiteDeadline
+  ) {
+    await page.waitForTimeout(10);
+  }
+
+  if (!config.submitPrerequisiteCompletedAt) {
+    throw new Error(
+      `The official booking prerequisite did not complete within ${prerequisiteWaitMs}ms; ` +
+      "refusing to send an invalid ConfirmOrder request."
+    );
+  }
+
   const agreementClicked = await page.evaluate(() => {
     const visible = (element) => {
       const rect = element.getBoundingClientRect();
@@ -1087,6 +1130,7 @@ async function clickDialogConfirm(page, config) {
   });
 
   if (agreementClicked) {
+    config.agreementAcceptedAt = Date.now();
     log("Accepted dialog agreement checkbox.");
     await page.waitForFunction(() => {
       const dialog = Array.from(
@@ -1104,7 +1148,7 @@ async function clickDialogConfirm(page, config) {
     }, {
       timeout: Math.max(100, Number(config.agreementStateWaitMs ?? 500))
     }).catch(() => {});
-    await page.waitForTimeout(Number(config.agreementClickDelayMs ?? 50));
+    await page.waitForTimeout(Number(config.agreementClickDelayMs ?? 300));
   }
 
   const dialogConfirmTexts = [
@@ -1302,6 +1346,8 @@ async function submit(page, config) {
   const ignoredRejections = await visibleSubmitRejections(page);
   const tracker = config.confirmOrderTracker;
   const attempt = tracker.begin(config.lastSelectedSelection);
+  config.agreementAcceptedAt = 0;
+  config.submitPrerequisiteCompletedAt = 0;
 
   if (ignoredRejections.length) {
     log(`Ignoring ${ignoredRejections.length} rejection message(s) left over from the previous attempt.`);
@@ -1593,15 +1639,31 @@ async function completeBooking(page, config) {
     try {
       while (true) {
         try {
-          if (config.directConfirmOrder !== false) {
-            const directResult = await submitDirect(page, config);
-
-            if (directResult !== null) {
-              return directResult;
+          try {
+            return await submit(page, config);
+          } catch (error) {
+            if (
+              !(error instanceof SubmitUnknownError) ||
+              config.directConfirmOrder !== true
+            ) {
+              throw error;
             }
+
+            log(
+              "The official button/dialog flow did not produce a ConfirmOrder request; " +
+              "trying the Vue fallback only after the official prerequisite was attempted."
+            );
           }
 
-          return await submit(page, config);
+          const directResult = await submitDirect(page, config);
+
+          if (directResult !== null) {
+            return directResult;
+          }
+
+          throw new SubmitUnknownError(
+            "Neither the official UI flow nor the Vue fallback produced a submit request."
+          );
         } catch (error) {
           if (
             error instanceof SubmitRetryableError &&
@@ -1666,6 +1728,7 @@ async function completeBooking(page, config) {
 }
 
 const config = await loadConfig();
+config.diagnosticSubmit = hasFlag("--diagnostic-submit");
 
 if (hasFlag("--live")) {
   config.dryRun = false;
@@ -1698,6 +1761,21 @@ if (config.blockSportsImages !== false) {
     }
 
     void route.continue();
+  });
+}
+
+if (config.diagnosticSubmit) {
+  await context.route("**/venue/personal/ConfirmOrder", async (route) => {
+    log("Diagnostic submit mode intercepted ConfirmOrder before it reached the server.");
+    await route.fulfill({
+      body: JSON.stringify({
+        code: 0,
+        data: "diagnostic-order",
+        msg: "操作成功"
+      }),
+      contentType: "application/json",
+      status: 200
+    });
   });
 }
 
@@ -1737,13 +1815,25 @@ page.on("request", (request) => {
   const headers = request.headers();
   const body = request.postData() ?? "";
   const attempt = config.confirmOrderTracker.attachRequest(request);
+  const now = Date.now();
+  const timing = [
+    config.lastSeatSelectedAt
+      ? `seatAge=${now - config.lastSeatSelectedAt}ms`
+      : "",
+    config.submitPrerequisiteCompletedAt
+      ? `prerequisiteAge=${now - config.submitPrerequisiteCompletedAt}ms`
+      : "prerequisite=missing",
+    config.agreementAcceptedAt
+      ? `agreementAge=${now - config.agreementAcceptedAt}ms`
+      : "agreement=direct"
+  ].filter(Boolean).join(" ");
   log(
     `ConfirmOrder API request${attempt ? ` #${attempt.id}` : ""}: ` +
     `method=${request.method()} bodyLength=${body.length} ` +
     `sid=${headers.sid ? `${headers.sid.length} chars` : "missing"} ` +
     `tim=${headers.tim ? `${headers.tim.length} chars` : "missing"} ` +
     `tid=${headers.tid ? `${headers.tid.length} chars` : "missing"} ` +
-    `contentType=${headers["content-type"] ?? "missing"}`
+    `contentType=${headers["content-type"] ?? "missing"} ${timing}`
   );
 });
 
@@ -1786,6 +1876,14 @@ page.on("response", async (response) => {
 
   try {
     const data = await response.json();
+
+    if (url.includes("/venue/moreSetting/getOne")) {
+      config.submitPrerequisiteCompletedAt = Date.now();
+      log(
+        `Official booking prerequisite completed: ` +
+        `status=${response.status()} code=${data?.code ?? "unknown"}.`
+      );
+    }
 
     if (url.includes("/venue/personal/ConfirmOrder")) {
       const result = {

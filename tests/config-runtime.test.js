@@ -36,7 +36,8 @@ test("legacy task configs keep booking choices but receive current runtime fixes
       sportName: "羽毛球"
     },
     {
-      agreementClickDelayMs: 50,
+      agreementClickDelayMs: 300,
+      directConfirmOrder: false,
       releaseObserverReloadIntervalMs: 80,
       sportName: "乒乓球"
     },
@@ -51,7 +52,8 @@ test("legacy task configs keep booking choices but receive current runtime fixes
 
   assert.equal(resolved.sportName, "羽毛球");
   assert.equal(resolved.venueName, "气膜体育中心");
-  assert.equal(resolved.agreementClickDelayMs, 50);
+  assert.equal(resolved.agreementClickDelayMs, 300);
+  assert.equal(resolved.directConfirmOrder, false);
   assert.equal(resolved.releaseObserverReloadIntervalMs, 80);
 });
 
