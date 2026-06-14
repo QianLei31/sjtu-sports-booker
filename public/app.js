@@ -246,6 +246,9 @@ function renderTasks(tasks) {
       const lastRun = taskTimeText(task.lastRunTime);
       const command = task.actions || "无执行命令";
       const configPath = task.configPath ? `<div class="task-command">${escapeHtml(task.configPath)}</div>` : "";
+      const backgroundMode = task.runWhenLoggedOff
+        ? "支持未登录后台运行"
+        : "需保持 Windows 用户登录";
 
       return `
         <article class="task-item">
@@ -255,6 +258,7 @@ function renderTasks(tasks) {
               <div class="task-meta">任务：${escapeHtml(task.taskName)}</div>
               <div class="task-meta">状态：${escapeHtml(taskStateText(task.state))} · 下次：${escapeHtml(nextRun)}</div>
               <div class="task-meta">上次：${escapeHtml(lastRun)} · 结果：${escapeHtml(taskResultText(task.lastTaskResult))}</div>
+              <div class="task-meta">运行条件：${escapeHtml(backgroundMode)}</div>
             </div>
             <div class="task-buttons">
               <button class="task-toggle" data-task-index="${index}" type="button">${task.state === "Disabled" ? "启用" : "禁用"}</button>

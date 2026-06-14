@@ -420,7 +420,7 @@ async function listScheduledTasks() {
       $Info = Get-ScheduledTaskInfo -TaskName $Task.TaskName -TaskPath $Task.TaskPath -ErrorAction SilentlyContinue
       $Arguments = (($Task.Actions | ForEach-Object { $_.Arguments }) -join " ")
       $ConfigPath = ""
-      if ($Arguments -match '--config\\s+(?:"([^"]+)"|(\\S+))') {
+      if ($Arguments -match '(?:--config|-ConfigPath)\\s+(?:"([^"]+)"|(\\S+))') {
         $ConfigPath = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
       }
       [pscustomobject]@{
@@ -430,10 +430,18 @@ async function listScheduledTasks() {
         lastRunTime = if ($Info -and $Info.LastRunTime) { $Info.LastRunTime.ToString("yyyy-MM-dd HH:mm:ss") } else { "" }
         lastTaskResult = if ($Info) { $Info.LastTaskResult } else { $null }
         nextRunTime = if ($Info -and $Info.NextRunTime) { $Info.NextRunTime.ToString("yyyy-MM-dd HH:mm:ss") } else { "" }
+        logonType = $Task.Principal.LogonType.ToString()
+        runWhenLoggedOff = $Task.Principal.LogonType.ToString() -notin @("Interactive", "InteractiveToken", "None")
         state = $Task.State.ToString()
         taskName = $Task.TaskName
         taskPath = $Task.TaskPath
-        triggers = (($Task.Triggers | ForEach-Object { $_.StartBoundary }) -join "\\n")
+        triggers = (($Task.Triggers | ForEach-Object {
+          if ($_.CimClass.CimClassName -eq "MSFT_TaskLogonTrigger") {
+            "登录时补跑"
+          } else {
+            $_.StartBoundary
+          }
+        }) -join "\\n")
         workingDirectory = (($Task.Actions | ForEach-Object { $_.WorkingDirectory }) -join "\\n")
       }
     }

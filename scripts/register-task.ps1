@@ -6,31 +6,44 @@ param(
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
-$Npm = (Get-Command npm.cmd).Source
-$Arguments = "run book"
+$PowerShell = (Get-Command powershell.exe).Source
+$Runner = Join-Path $Root "scripts\run-scheduled-task.ps1"
+$Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$Runner`" -At `"$At`""
 
 if ($ConfigPath) {
   $ResolvedConfigPath = (Resolve-Path -LiteralPath $ConfigPath).Path
-  $Arguments = "run book -- --config `"$ResolvedConfigPath`""
+  $Arguments += " -ConfigPath `"$ResolvedConfigPath`""
 }
 
 $Action = New-ScheduledTaskAction `
-  -Execute $Npm `
+  -Execute $PowerShell `
   -Argument $Arguments `
   -WorkingDirectory $Root
 
-$Trigger = New-ScheduledTaskTrigger -Daily -At $At
-$Settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -WakeToRun
+$CurrentUser = "$env:USERDOMAIN\$env:USERNAME"
+$Triggers = @(
+  (New-ScheduledTaskTrigger -Daily -At $At),
+  (New-ScheduledTaskTrigger -AtLogOn -User $CurrentUser)
+)
+$Settings = New-ScheduledTaskSettingsSet `
+  -StartWhenAvailable `
+  -WakeToRun `
+  -AllowStartIfOnBatteries `
+  -DontStopIfGoingOnBatteries `
+  -ExecutionTimeLimit (New-TimeSpan -Minutes 30) `
+  -MultipleInstances IgnoreNew
 
 Register-ScheduledTask `
   -TaskName $TaskName `
   -Action $Action `
-  -Trigger $Trigger `
+  -Trigger $Triggers `
   -Settings $Settings `
   -Description "Run SJTU sports booking automation." `
   -Force | Out-Null
 
 Write-Host "Registered task '$TaskName' at $At daily."
+Write-Host "A logon trigger can catch up within 15 minutes if the daily trigger was missed."
+Write-Host "This user-level task still requires a Windows login session before it can run."
 if ($ConfigPath) {
   Write-Host "Config: $ResolvedConfigPath"
 }
