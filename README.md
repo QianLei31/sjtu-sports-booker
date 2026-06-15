@@ -84,7 +84,6 @@ http://127.0.0.1:4317/mock-jaccount.html
 - `bookingSubmitSafetyLimit`: `bookingSubmitAttempts` 为 `0` 时的防死循环上限，默认 `100`
 - `sameSelectionSubmitRetries`: 对“非法请求”等瞬时响应重试同一个格子的次数，默认 `2`
 - `submitPrerequisiteWaitMs`: 点击一次“立即下单”后等待官网条款接口 `/venue/moreSetting/getOne` 和条款弹窗完成的上限，默认 `2500` 毫秒；不会在高峰期重复点击下单按钮
-- `retryDialogCloseWaitMs`: 场地被抢后等待旧条款弹窗彻底关闭的上限，默认 `1200` 毫秒；残留弹窗仍存在时会刷新场馆页再尝试
 - `agreementClickDelayMs`: 条款勾选后等待官网状态稳定的时间，默认 `300` 毫秒
 - `postSubmitSettleMs`: 最后提交订单后的收尾等待，默认 `1000` 毫秒
 - `captureLiveScreenshots`: 默认 `false`，正式抢场时不在关键路径截图；dry-run 仍会截图
@@ -159,5 +158,7 @@ npm run unschedule
 每次下单都按对应的 Playwright Request 对象关联官网 `ConfirmOrder` 响应。只有 `code=0` 或明确的订单/支付页面才算成功；明确“已被预定”才会跳过格子；结果未知时会保留当前选择并停止，避免因误判而重复下单。
 
 下单默认走官网完整的“立即下单 -> 获取条款 -> 勾选条款 -> 提交订单”流程。`directConfirmOrder` 默认关闭，因为直接调用 Vue 的 `agreeTerms()` 会跳过官网条款接口，实际会被服务器判为“非法请求”。开发诊断可运行 `npm run book -- --live --now --diagnostic-submit`，它会走完整 UI 流程但在本地拦截最终 `ConfirmOrder`，不会产生真实订单；追加 `--diagnostic-reject-first` 会模拟第一个场地被抢，用于验证自动切换下一个格子的完整流程。
+
+场地被抢后，右侧已选场地侧栏会保留，这是官网的正常行为。脚本只取消旧格并直接点击下一个可选格；若条款层仍挡在上面，只关闭条款层，不等待侧栏消失，也不刷新场馆页。
 
 正式启用前建议先 dry run 一次，并确认学校预约规则允许这类自动化。验证码自动识别不在当前实现中，若 jAccount 要求验证码，任务会截图并明确失败。

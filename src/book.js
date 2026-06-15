@@ -1558,13 +1558,19 @@ function handleSubmitOutcome(outcome, tracker, attempt) {
 
 async function clearSelectedSeats(page, config) {
   const result = await page.evaluate(() => {
-    let closedDialogs = 0;
+    let closedAgreementDialogs = 0;
 
     for (const dialog of document.querySelectorAll(".el-dialog, .el-message-box, [role='dialog']")) {
       const rect = dialog.getBoundingClientRect();
       const style = getComputedStyle(dialog);
 
-      if (!rect.width || !rect.height || style.display === "none" || style.visibility === "hidden") {
+      if (
+        !rect.width ||
+        !rect.height ||
+        style.display === "none" ||
+        style.visibility === "hidden" ||
+        !dialog.textContent.includes("本人已认真阅读")
+      ) {
         continue;
       }
 
@@ -1574,7 +1580,7 @@ async function clearSelectedSeats(page, config) {
 
       if (close instanceof HTMLElement) {
         close.click();
-        closedDialogs += 1;
+        closedAgreementDialogs += 1;
       }
     }
 
@@ -1599,55 +1605,11 @@ async function clearSelectedSeats(page, config) {
 
     return {
       cleared: selected.length,
-      closedDialogs,
+      closedAgreementDialogs,
       removedMessages
     };
   }).catch(() => 0);
   const cleared = Number(result?.cleared ?? result ?? 0);
-  const dialogCloseWaitMs = Math.max(
-    100,
-    Number(config.retryDialogCloseWaitMs ?? 1200)
-  );
-
-  if (result?.closedDialogs) {
-    await page.waitForFunction(() => {
-      const visible = (element) => {
-        const rect = element.getBoundingClientRect();
-        const style = getComputedStyle(element);
-        return rect.width > 0 &&
-          rect.height > 0 &&
-          style.display !== "none" &&
-          style.visibility !== "hidden";
-      };
-
-      return !Array.from(
-        document.querySelectorAll(".el-dialog, .el-message-box, [role='dialog']")
-      ).some((element) =>
-        visible(element) &&
-        element.textContent.includes("本人已认真阅读")
-      );
-    }, {
-      timeout: dialogCloseWaitMs
-    }).catch(() => {});
-  }
-
-  const residualDialogs = await page.evaluate(() => {
-    const visible = (element) => {
-      const rect = element.getBoundingClientRect();
-      const style = getComputedStyle(element);
-      return rect.width > 0 &&
-        rect.height > 0 &&
-        style.display !== "none" &&
-        style.visibility !== "hidden";
-    };
-
-    return Array.from(
-      document.querySelectorAll(".el-dialog, .el-message-box, [role='dialog']")
-    ).filter((element) =>
-      visible(element) &&
-      element.textContent.includes("本人已认真阅读")
-    ).length;
-  }).catch(() => 0);
 
   if (cleared) {
     log(`Cleared ${cleared} selected seat(s) before trying the next grid cell.`);
@@ -1657,26 +1619,18 @@ async function clearSelectedSeats(page, config) {
     log(`Cleared ${result.removedMessages} stale rejection message(s) before retry.`);
   }
 
-  if (result?.closedDialogs) {
-    log(`Closed ${result.closedDialogs} residual submit dialog(s) before retry.`);
-  }
-
-  if (residualDialogs) {
+  if (result?.closedAgreementDialogs) {
     log(
-      `${residualDialogs} booking agreement dialog(s) remained visible after ` +
-      `${dialogCloseWaitMs}ms; the venue page will reload before retry.`
+      `Dismissed ${result.closedAgreementDialogs} agreement layer(s); ` +
+      "the selected-seat panel stays open for the next cell."
     );
   }
 
-  if (cleared || result?.removedMessages || result?.closedDialogs) {
+  if (cleared || result?.removedMessages || result?.closedAgreementDialogs) {
     await page.waitForTimeout(Number(config.reselectAfterRejectionDelayMs ?? 40));
   }
 
-  return {
-    ...result,
-    cleared,
-    residualDialogs
-  };
+  return cleared;
 }
 
 async function hasSeatGrid(page) {
@@ -1688,11 +1642,8 @@ async function hasSeatGrid(page) {
 
 async function reloadVenueForReselect(page, config) {
   if (config.fastReselectAfterRejection !== false && await hasSeatGrid(page)) {
-    const cleanup = await clearSelectedSeats(page, config);
-
-    if (!cleanup.residualDialogs) {
-      return;
-    }
+    await clearSelectedSeats(page, config);
+    return;
   }
 
   log("Refreshing venue page to reselect after server rejection.");

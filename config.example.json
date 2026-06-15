@@ -55,7 +55,6 @@
   "seatSelectionStrategy": "random",
   "fastReselectAfterRejection": true,
   "reselectAfterRejectionDelayMs": 40,
-  "retryDialogCloseWaitMs": 1200,
   "reselectDateWaitMs": 5000,
   "retryReloadWaitUntil": "domcontentloaded",
   "retryGridWaitMs": 3000,
