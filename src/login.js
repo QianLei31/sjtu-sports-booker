@@ -8,7 +8,6 @@ import {
   safeWaitForPage,
   screenshot
 } from "./common.js";
-import { credentialFilePath, loadCredentials } from "./credentials.js";
 import { autoFillLogin as autoFillLoginForm } from "./login-form.js";
 import { restoreBrowserState, saveBrowserState } from "./storage.js";
 
@@ -107,110 +106,6 @@ async function waitForLogin(page, config, timeoutMs) {
   }
 
   return false;
-}
-
-async function fillFirstVisible(page, selectors, value, label) {
-  for (const selector of selectors) {
-    const locator = page.locator(selector).first();
-
-    if (!await locator.isVisible().catch(() => false)) {
-      continue;
-    }
-
-    await locator.fill(value, {
-      timeout: 3000
-    });
-    log(`Filled ${label}.`);
-    return true;
-  }
-
-  return false;
-}
-
-async function isCaptchaVisible(page) {
-  const selectors = [
-    "#input-login-captcha",
-    "#captcha-img",
-    "input[name='captcha']",
-    "input[id*='captcha' i]",
-    "img[id*='captcha' i]"
-  ];
-
-  for (const selector of selectors) {
-    if (await page.locator(selector).first().isVisible().catch(() => false)) {
-      return true;
-    }
-  }
-
-  return false;
-}
-
-async function clickLoginSubmit(page) {
-  const selectors = [
-    "#submit-button",
-    "button[type='submit']",
-    "input[type='submit']"
-  ];
-
-  for (const selector of selectors) {
-    const locator = page.locator(selector).first();
-
-    if (await locator.isVisible().catch(() => false)) {
-      await locator.click({ timeout: 3000 });
-      log("Clicked login submit.");
-      return true;
-    }
-  }
-
-  return maybeClickVisibleText(page, "登录", {
-    exact: true,
-    label: "login submit",
-    timeout: 3000
-  });
-}
-
-async function autoFillLogin(page) {
-  const credentials = await loadCredentials();
-
-  if (!credentials) {
-    log(`No local credentials found. Create ${credentialFilePath} or set SJTU_USERNAME/SJTU_PASSWORD, then rerun login.`);
-    return false;
-  }
-
-  const userFilled = await fillFirstVisible(page, [
-    "#user",
-    "#username",
-    "#input-login-user",
-    "input[name='user']",
-    "input[name='username']",
-    "input[name='loginName']",
-    "input[autocomplete='username']",
-    "input[type='text']:not([id*='captcha' i]):not([name*='captcha' i])"
-  ], credentials.username, "username");
-  const passwordFilled = await fillFirstVisible(page, [
-    "#pass",
-    "#password",
-    "#input-login-pass",
-    "input[name='pass']",
-    "input[name='password']",
-    "input[autocomplete='current-password']",
-    "input[type='password']"
-  ], credentials.password, "password");
-
-  if (!userFilled || !passwordFilled) {
-    log("Could not find both username and password fields on the current page.");
-    return false;
-  }
-
-  log(`Credentials loaded from ${credentials.source}.`);
-
-  if (await isCaptchaVisible(page)) {
-    log("Captcha is visible. Username and password are filled; please finish captcha and submit in the browser window.");
-    return true;
-  }
-
-  await clickLoginSubmit(page).catch(() => false);
-  return true;
 }
 
 const config = await loadConfig();

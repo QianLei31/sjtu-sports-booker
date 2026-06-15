@@ -278,11 +278,6 @@ function buildScheduledTaskName(config, at, id) {
   return `SJTU Booking ${time} ${slot} ${suffix}`;
 }
 
-function extractConfigPath(argumentsText) {
-  const match = /--config\s+(?:"([^"]+)"|(\S+))/i.exec(String(argumentsText ?? ""));
-  return match ? (match[1] || match[2] || "") : "";
-}
-
 async function createScheduledTaskSnapshot(at) {
   const config = await loadConfig();
   const id = `${timestamp()}-${Math.random().toString(36).slice(2, 8)}`;

@@ -430,8 +430,6 @@ async function clickTimeSlot(page, config) {
   log(`No selectable seat after ${attempts} scans. ${summary}`);
   await screenshot(page, "time-slot-not-found");
   throw new Error(`Could not find any configured time slot after ${attempts} scans: ${summary}`);
-
-  return false;
 }
 
 async function visibleLoginText(page, config) {
