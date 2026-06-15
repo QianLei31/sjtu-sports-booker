@@ -1053,29 +1053,8 @@ async function synchronizeReleaseClock(config) {
   return result.offsetMs;
 }
 
-async function clickDialogConfirm(page, config) {
-  const prerequisiteWaitMs = Math.max(
-    100,
-    Number(config.submitPrerequisiteWaitMs ?? 2500)
-  );
-  const prerequisiteDeadline = Date.now() + prerequisiteWaitMs;
-
-  while (
-    !config.submitPrerequisiteCompletedAt &&
-    Date.now() < prerequisiteDeadline
-  ) {
-    await page.waitForTimeout(10);
-  }
-
-  if (!config.submitPrerequisiteCompletedAt) {
-    throw new SubmitRetryableError(
-      `The official booking prerequisite did not complete within ${prerequisiteWaitMs}ms; ` +
-      "the same selected cell should retry from the official order button."
-    );
-  }
-
-  const agreementWaitMs = Math.max(100, prerequisiteDeadline - Date.now());
-  const hasAgreementDialog = await page.waitForFunction(() => {
+async function hasVisibleAgreementDialog(page) {
+  return page.evaluate(() => {
     const visible = (element) => {
       const rect = element.getBoundingClientRect();
       const style = getComputedStyle(element);
@@ -1091,11 +1070,61 @@ async function clickDialogConfirm(page, config) {
       visible(element) &&
       element.textContent.includes("本人已认真阅读")
     );
-  }, {
-    timeout: agreementWaitMs
-  }).then(() => true).catch(() => false);
+  }).catch(() => false);
+}
+
+async function clickDialogConfirm(page, config, options = {}) {
+  const reuseExistingDialog = options.reuseExistingDialog === true;
+  const prerequisiteWaitMs = Math.max(
+    100,
+    Number(config.submitPrerequisiteWaitMs ?? 2500)
+  );
+  const prerequisiteDeadline = Date.now() + prerequisiteWaitMs;
+
+  if (!reuseExistingDialog) {
+    while (
+      !config.submitPrerequisiteCompletedAt &&
+      Date.now() < prerequisiteDeadline
+    ) {
+      await page.waitForTimeout(10);
+    }
+
+    if (!config.submitPrerequisiteCompletedAt) {
+      throw new SubmitRetryableError(
+        `The official booking prerequisite did not complete within ${prerequisiteWaitMs}ms; ` +
+        "the same selected cell should retry from the official order button."
+      );
+    }
+  }
+
+  const hasAgreementDialog = reuseExistingDialog
+    ? await hasVisibleAgreementDialog(page)
+    : await page.waitForFunction(() => {
+      const visible = (element) => {
+        const rect = element.getBoundingClientRect();
+        const style = getComputedStyle(element);
+        return rect.width > 0 &&
+          rect.height > 0 &&
+          style.visibility !== "hidden" &&
+          style.display !== "none";
+      };
+
+      return Array.from(
+        document.querySelectorAll(".el-dialog, .el-message-box, [role='dialog']")
+      ).some((element) =>
+        visible(element) &&
+        element.textContent.includes("本人已认真阅读")
+      );
+    }, {
+      timeout: Math.max(100, prerequisiteDeadline - Date.now())
+    }).then(() => true).catch(() => false);
 
   if (!hasAgreementDialog) {
+    if (reuseExistingDialog) {
+      log("The previous agreement dialog finished closing; using the order button again.");
+      return "";
+    }
+
     throw new SubmitRetryableError(
       `The booking agreement dialog did not become visible within ${prerequisiteWaitMs}ms; ` +
       "the same selected cell should retry from the official order button."
@@ -1166,20 +1195,50 @@ async function clickDialogConfirm(page, config) {
     "确认"
   ];
 
-  for (const text of dialogConfirmTexts) {
-    const locator = page
-      .locator(".el-dialog:visible, .el-message-box:visible, [role='dialog']:visible")
-      .getByText(text, { exact: false });
+  const clickedText = await page.evaluate((texts) => {
+    const visible = (element) => {
+      const rect = element.getBoundingClientRect();
+      const style = getComputedStyle(element);
+      return rect.width > 0 &&
+        rect.height > 0 &&
+        style.display !== "none" &&
+        style.visibility !== "hidden";
+    };
+    const dialog = Array.from(
+      document.querySelectorAll(".el-dialog, .el-message-box, [role='dialog']")
+    ).find((element) =>
+      visible(element) &&
+      element.textContent.includes("本人已认真阅读")
+    );
 
-    if (await locator.count().catch(() => 0)) {
-      const button = locator.first();
+    if (!dialog) {
+      return "";
+    }
 
-      if (await button.isVisible().catch(() => false)) {
-        await button.click({ timeout: config.timeouts.actionMs });
-        log(`Clicked dialog confirm ${text}.`);
+    for (const text of texts) {
+      const label = Array.from(dialog.querySelectorAll("button, .el-button, [role='button'], span"))
+        .find((element) =>
+          visible(element) &&
+          (element.textContent || "").includes(text)
+        );
+      const target = label?.closest("button, .el-button, [role='button']") ?? label;
+
+      if (target instanceof HTMLElement) {
+        target.click();
         return text;
       }
     }
+
+    return "";
+  }, dialogConfirmTexts).catch(() => "");
+
+  if (clickedText) {
+    log(`Clicked dialog confirm ${clickedText}.`);
+    return clickedText;
+  }
+
+  if (reuseExistingDialog) {
+    log("The previous agreement dialog was no longer actionable; using the order button again.");
   }
 
   return "";
@@ -1449,9 +1508,19 @@ async function submit(page, config) {
   const ignoredRejections = await visibleSubmitRejections(page);
   const tracker = config.confirmOrderTracker;
   const attempt = tracker.begin(config.lastSelectedSelection);
-  let officialFlowStarted = false;
-  config.agreementAcceptedAt = 0;
-  config.submitPrerequisiteCompletedAt = 0;
+  const reusedAgreementDialog = await hasVisibleAgreementDialog(page);
+  let officialFlowStarted = reusedAgreementDialog;
+  let shouldReuseAgreementDialog = reusedAgreementDialog;
+
+  if (reusedAgreementDialog) {
+    log(
+      "Reusing the open booking agreement after switching the selected cell; " +
+      "the next action is submit order."
+    );
+  } else {
+    config.agreementAcceptedAt = 0;
+    config.submitPrerequisiteCompletedAt = 0;
+  }
 
   if (ignoredRejections.length) {
     log(`Ignoring ${ignoredRejections.length} rejection message(s) left over from the previous attempt.`);
@@ -1464,7 +1533,10 @@ async function submit(page, config) {
 
     if (officialFlowStarted) {
       try {
-        dialogClicked = await clickDialogConfirm(page, config);
+        dialogClicked = await clickDialogConfirm(page, config, {
+          reuseExistingDialog: shouldReuseAgreementDialog
+        });
+        shouldReuseAgreementDialog = false;
       } catch (error) {
         tracker.abandon(attempt);
         throw error;
@@ -1558,32 +1630,6 @@ function handleSubmitOutcome(outcome, tracker, attempt) {
 
 async function clearSelectedSeats(page, config) {
   const result = await page.evaluate(() => {
-    let closedAgreementDialogs = 0;
-
-    for (const dialog of document.querySelectorAll(".el-dialog, .el-message-box, [role='dialog']")) {
-      const rect = dialog.getBoundingClientRect();
-      const style = getComputedStyle(dialog);
-
-      if (
-        !rect.width ||
-        !rect.height ||
-        style.display === "none" ||
-        style.visibility === "hidden" ||
-        !dialog.textContent.includes("本人已认真阅读")
-      ) {
-        continue;
-      }
-
-      const close = dialog.querySelector(
-        ".el-dialog__close, .el-message-box__close, [aria-label='Close'], [aria-label='关闭']"
-      );
-
-      if (close instanceof HTMLElement) {
-        close.click();
-        closedAgreementDialogs += 1;
-      }
-    }
-
     const selected = Array.from(document.querySelectorAll(".selected-seat"));
 
     for (const seat of selected) {
@@ -1605,7 +1651,6 @@ async function clearSelectedSeats(page, config) {
 
     return {
       cleared: selected.length,
-      closedAgreementDialogs,
       removedMessages
     };
   }).catch(() => 0);
@@ -1619,14 +1664,7 @@ async function clearSelectedSeats(page, config) {
     log(`Cleared ${result.removedMessages} stale rejection message(s) before retry.`);
   }
 
-  if (result?.closedAgreementDialogs) {
-    log(
-      `Dismissed ${result.closedAgreementDialogs} agreement layer(s); ` +
-      "the selected-seat panel stays open for the next cell."
-    );
-  }
-
-  if (cleared || result?.removedMessages || result?.closedAgreementDialogs) {
+  if (cleared || result?.removedMessages) {
     await page.waitForTimeout(Number(config.reselectAfterRejectionDelayMs ?? 40));
   }
 
