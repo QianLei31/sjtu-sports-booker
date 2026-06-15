@@ -33,12 +33,15 @@ test("legacy task configs keep booking choices but receive current runtime fixes
     {
       agreementClickDelayMs: 300,
       directConfirmOrder: true,
+      retryDialogCloseWaitMs: 400,
       sportName: "羽毛球"
     },
     {
       agreementClickDelayMs: 300,
       directConfirmOrder: false,
       releaseObserverReloadIntervalMs: 80,
+      retryDialogCloseWaitMs: 1200,
+      submitPrerequisiteWaitMs: 2500,
       sportName: "乒乓球"
     },
     {
@@ -55,6 +58,8 @@ test("legacy task configs keep booking choices but receive current runtime fixes
   assert.equal(resolved.agreementClickDelayMs, 300);
   assert.equal(resolved.directConfirmOrder, false);
   assert.equal(resolved.releaseObserverReloadIntervalMs, 80);
+  assert.equal(resolved.retryDialogCloseWaitMs, 1200);
+  assert.equal(resolved.submitPrerequisiteWaitMs, 2500);
 });
 
 test("versioned task documents contain only per-task booking choices", () => {

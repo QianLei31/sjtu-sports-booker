@@ -1054,7 +1054,28 @@ async function synchronizeReleaseClock(config) {
 }
 
 async function clickDialogConfirm(page, config) {
-  const hasAgreementDialog = await page.evaluate(() => {
+  const prerequisiteWaitMs = Math.max(
+    100,
+    Number(config.submitPrerequisiteWaitMs ?? 2500)
+  );
+  const prerequisiteDeadline = Date.now() + prerequisiteWaitMs;
+
+  while (
+    !config.submitPrerequisiteCompletedAt &&
+    Date.now() < prerequisiteDeadline
+  ) {
+    await page.waitForTimeout(10);
+  }
+
+  if (!config.submitPrerequisiteCompletedAt) {
+    throw new SubmitRetryableError(
+      `The official booking prerequisite did not complete within ${prerequisiteWaitMs}ms; ` +
+      "the same selected cell should retry from the official order button."
+    );
+  }
+
+  const agreementWaitMs = Math.max(100, prerequisiteDeadline - Date.now());
+  const hasAgreementDialog = await page.waitForFunction(() => {
     const visible = (element) => {
       const rect = element.getBoundingClientRect();
       const style = getComputedStyle(element);
@@ -1070,29 +1091,14 @@ async function clickDialogConfirm(page, config) {
       visible(element) &&
       element.textContent.includes("本人已认真阅读")
     );
-  }).catch(() => false);
+  }, {
+    timeout: agreementWaitMs
+  }).then(() => true).catch(() => false);
 
   if (!hasAgreementDialog) {
-    return "";
-  }
-
-  const prerequisiteWaitMs = Math.max(
-    100,
-    Number(config.submitPrerequisiteWaitMs ?? 1000)
-  );
-  const prerequisiteDeadline = Date.now() + prerequisiteWaitMs;
-
-  while (
-    !config.submitPrerequisiteCompletedAt &&
-    Date.now() < prerequisiteDeadline
-  ) {
-    await page.waitForTimeout(10);
-  }
-
-  if (!config.submitPrerequisiteCompletedAt) {
-    throw new Error(
-      `The official booking prerequisite did not complete within ${prerequisiteWaitMs}ms; ` +
-      "refusing to send an invalid ConfirmOrder request."
+    throw new SubmitRetryableError(
+      `The booking agreement dialog did not become visible within ${prerequisiteWaitMs}ms; ` +
+      "the same selected cell should retry from the official order button."
     );
   }
 
@@ -1443,6 +1449,7 @@ async function submit(page, config) {
   const ignoredRejections = await visibleSubmitRejections(page);
   const tracker = config.confirmOrderTracker;
   const attempt = tracker.begin(config.lastSelectedSelection);
+  let officialFlowStarted = false;
   config.agreementAcceptedAt = 0;
   config.submitPrerequisiteCompletedAt = 0;
 
@@ -1453,7 +1460,16 @@ async function submit(page, config) {
   for (let step = 1; step <= maxSteps; step += 1) {
     log(`Submit step ${step}/${maxSteps}.`);
 
-    const dialogClicked = await clickDialogConfirm(page, config);
+    let dialogClicked = "";
+
+    if (officialFlowStarted) {
+      try {
+        dialogClicked = await clickDialogConfirm(page, config);
+      } catch (error) {
+        tracker.abandon(attempt);
+        throw error;
+      }
+    }
 
     if (dialogClicked) {
       const outcome = await waitForSubmitOutcome(
@@ -1475,6 +1491,7 @@ async function submit(page, config) {
         exact: false,
         label: `confirm ${text}`
       })) {
+        officialFlowStarted = true;
         await waitForSubmitState(page, config);
         await page.waitForTimeout(submitStepDelayMs);
         const outcome = await readSubmitOutcome(
@@ -1587,6 +1604,50 @@ async function clearSelectedSeats(page, config) {
     };
   }).catch(() => 0);
   const cleared = Number(result?.cleared ?? result ?? 0);
+  const dialogCloseWaitMs = Math.max(
+    100,
+    Number(config.retryDialogCloseWaitMs ?? 1200)
+  );
+
+  if (result?.closedDialogs) {
+    await page.waitForFunction(() => {
+      const visible = (element) => {
+        const rect = element.getBoundingClientRect();
+        const style = getComputedStyle(element);
+        return rect.width > 0 &&
+          rect.height > 0 &&
+          style.display !== "none" &&
+          style.visibility !== "hidden";
+      };
+
+      return !Array.from(
+        document.querySelectorAll(".el-dialog, .el-message-box, [role='dialog']")
+      ).some((element) =>
+        visible(element) &&
+        element.textContent.includes("本人已认真阅读")
+      );
+    }, {
+      timeout: dialogCloseWaitMs
+    }).catch(() => {});
+  }
+
+  const residualDialogs = await page.evaluate(() => {
+    const visible = (element) => {
+      const rect = element.getBoundingClientRect();
+      const style = getComputedStyle(element);
+      return rect.width > 0 &&
+        rect.height > 0 &&
+        style.display !== "none" &&
+        style.visibility !== "hidden";
+    };
+
+    return Array.from(
+      document.querySelectorAll(".el-dialog, .el-message-box, [role='dialog']")
+    ).filter((element) =>
+      visible(element) &&
+      element.textContent.includes("本人已认真阅读")
+    ).length;
+  }).catch(() => 0);
 
   if (cleared) {
     log(`Cleared ${cleared} selected seat(s) before trying the next grid cell.`);
@@ -1600,11 +1661,22 @@ async function clearSelectedSeats(page, config) {
     log(`Closed ${result.closedDialogs} residual submit dialog(s) before retry.`);
   }
 
+  if (residualDialogs) {
+    log(
+      `${residualDialogs} booking agreement dialog(s) remained visible after ` +
+      `${dialogCloseWaitMs}ms; the venue page will reload before retry.`
+    );
+  }
+
   if (cleared || result?.removedMessages || result?.closedDialogs) {
     await page.waitForTimeout(Number(config.reselectAfterRejectionDelayMs ?? 40));
   }
 
-  return cleared;
+  return {
+    ...result,
+    cleared,
+    residualDialogs
+  };
 }
 
 async function hasSeatGrid(page) {
@@ -1616,8 +1688,11 @@ async function hasSeatGrid(page) {
 
 async function reloadVenueForReselect(page, config) {
   if (config.fastReselectAfterRejection !== false && await hasSeatGrid(page)) {
-    await clearSelectedSeats(page, config);
-    return;
+    const cleanup = await clearSelectedSeats(page, config);
+
+    if (!cleanup.residualDialogs) {
+      return;
+    }
   }
 
   log("Refreshing venue page to reselect after server rejection.");
@@ -1826,6 +1901,7 @@ async function completeBooking(page, config) {
 
 const config = await loadConfig();
 config.diagnosticSubmit = hasFlag("--diagnostic-submit");
+config.diagnosticRejectFirst = hasFlag("--diagnostic-reject-first");
 
 if (hasFlag("--live")) {
   config.dryRun = false;
@@ -1862,13 +1938,20 @@ if (config.blockSportsImages !== false) {
 }
 
 if (config.diagnosticSubmit) {
+  let diagnosticSubmitCount = 0;
+
   await context.route("**/venue/personal/ConfirmOrder", async (route) => {
+    diagnosticSubmitCount += 1;
     log("Diagnostic submit mode intercepted ConfirmOrder before it reached the server.");
+    const rejectFirst = config.diagnosticRejectFirst && diagnosticSubmitCount === 1;
+    const selection = config.lastSelectedSelection ?? {};
     await route.fulfill({
       body: JSON.stringify({
-        code: 0,
-        data: "diagnostic-order",
-        msg: "操作成功"
+        code: rejectFirst ? 500 : 0,
+        data: rejectFirst ? null : "diagnostic-order",
+        msg: rejectFirst
+          ? `${selection.courtText ?? "场地"} ${selection.slot ?? ""} 已被预定，请重新选择时段。`
+          : "操作成功"
       }),
       contentType: "application/json",
       status: 200
