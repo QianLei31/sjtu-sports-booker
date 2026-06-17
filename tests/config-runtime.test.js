@@ -31,12 +31,12 @@ test("mergeConfigLayers preserves nested timeout defaults", () => {
 test("legacy task configs keep booking choices but receive current runtime fixes", () => {
   const resolved = resolveConfiguredDocument(
     {
-      agreementClickDelayMs: 300,
+      agreementClickDelayMs: 50,
       directConfirmOrder: true,
       sportName: "羽毛球"
     },
     {
-      agreementClickDelayMs: 300,
+      agreementClickDelayMs: 50,
       directConfirmOrder: false,
       releaseObserverReloadIntervalMs: 80,
       submitPrerequisiteWaitMs: 2500,
@@ -53,7 +53,7 @@ test("legacy task configs keep booking choices but receive current runtime fixes
 
   assert.equal(resolved.sportName, "羽毛球");
   assert.equal(resolved.venueName, "气膜体育中心");
-  assert.equal(resolved.agreementClickDelayMs, 300);
+  assert.equal(resolved.agreementClickDelayMs, 50);
   assert.equal(resolved.directConfirmOrder, false);
   assert.equal(resolved.releaseObserverReloadIntervalMs, 80);
   assert.equal(resolved.submitPrerequisiteWaitMs, 2500);

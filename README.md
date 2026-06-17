@@ -68,13 +68,13 @@ http://127.0.0.1:4317/mock-jaccount.html
 - `releaseObserverTimeoutMs`: 观察浏览器等待放号的最长时间，默认 `180000` 毫秒
 - `dateAppearWaitMs`: 放场后等待目标日期出现的最长时间，默认 `180000` 毫秒；目标日期没出现时会快速刷新并重试，避免网站延迟放场导致直接退出
 - `nowDateAppearWaitMs`: 使用 `--now` 立即执行时等待目标日期出现的最长时间，默认 `10000` 毫秒
-- `datePollIntervalMs`: 日期检查间隔，默认 `80` 毫秒
+- `datePollIntervalMs`: 日期检查间隔，默认 `30` 毫秒
 - `dateRefreshIntervalMs`: 等日期期间刷新详情页的间隔，默认 `250` 毫秒
-- `postDateClickDelayMs`: 点日期后等待场地格刷新的时间，默认 `50`
+- `postDateClickDelayMs`: 点日期后等待场地格刷新的时间，默认 `0`
 - `seatScanAttempts`: 每次抢场最多扫格次数，默认 `25`
 - `seatScanDelayMs`: 没扫到时两次扫描之间的间隔，默认 `60` 毫秒；一次扫描会在页面内按时段优先级检查所有目标格
 - `afterSeatClickDelayMs`: 选中格子后进入下单步骤前的短等待，默认 `0` 毫秒
-- `submitStepDelayMs`: 下单步骤间的短等待，默认 `120` 毫秒；弹窗/订单页出现会提前继续
+- `submitStepDelayMs`: 下单步骤间的短等待，默认 `0` 毫秒；弹窗/订单页出现会提前继续
 - `submitStateWaitMs`: 等“预订须知”弹窗或订单页出现的上限，默认 `900` 毫秒
 - `postSubmitConfirmMs`: 点“提交订单”后等待待支付/订单状态或服务器拒绝提示的最长时间，默认 `25000` 毫秒；高峰期服务器可能十几秒后才创建订单
 - `unknownSubmitGraceMs`: 已发出下单请求但响应未到时额外保留当前选择的时间，默认 `5000` 毫秒
@@ -84,7 +84,7 @@ http://127.0.0.1:4317/mock-jaccount.html
 - `bookingSubmitSafetyLimit`: `bookingSubmitAttempts` 为 `0` 时的防死循环上限，默认 `100`
 - `sameSelectionSubmitRetries`: 对“非法请求”等瞬时响应重试同一个格子的次数，默认 `2`
 - `submitPrerequisiteWaitMs`: 点击一次“立即下单”后等待官网条款接口 `/venue/moreSetting/getOne` 和条款弹窗完成的上限，默认 `2500` 毫秒；不会在高峰期重复点击下单按钮
-- `agreementClickDelayMs`: 条款勾选后等待官网状态稳定的时间，默认 `300` 毫秒
+- `agreementClickDelayMs`: 条款勾选后等待官网状态稳定的时间，默认 `50` 毫秒
 - `postSubmitSettleMs`: 最后提交订单后的收尾等待，默认 `1000` 毫秒
 - `captureLiveScreenshots`: 默认 `false`，正式抢场时不在关键路径截图；dry-run 仍会截图
 - `autoRefreshLoginBeforeBooking`: 默认 `true`，预约脚本启动后如果发现已经登出，会自动点登录并填写本地凭据；如果页面要求验证码，会保存截图并明确失败，不会继续抢场
