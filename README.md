@@ -73,6 +73,7 @@ http://127.0.0.1:4317/mock-jaccount.html
 - `postDateClickDelayMs`: 点日期后等待场地格刷新的时间，默认 `0`
 - `seatScanAttempts`: 每次抢场最多扫格次数，默认 `25`
 - `seatScanDelayMs`: 没扫到时两次扫描之间的间隔，默认 `60` 毫秒；一次扫描会在页面内按时段优先级检查所有目标格
+- `initialNoSelectableRetryMs`: 刚放场后如果目标时段全灰，继续刷新并重试的初始窗口，默认 `6000` 毫秒，避免目标日期先出现但座位数据未完全热加载导致过早退出
 - `afterSeatClickDelayMs`: 选中格子后进入下单步骤前的短等待，默认 `0` 毫秒
 - `submitStepDelayMs`: 下单步骤间的短等待，默认 `0` 毫秒；弹窗/订单页出现会提前继续
 - `submitStateWaitMs`: 等“预订须知”弹窗或订单页出现的上限，默认 `900` 毫秒

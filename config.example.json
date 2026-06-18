@@ -37,6 +37,8 @@
   "postDateClickDelayMs": 0,
   "seatScanAttempts": 25,
   "seatScanDelayMs": 60,
+  "initialNoSelectableRetryMs": 6000,
+  "initialNoSelectableDateWaitMs": 1200,
   "afterSeatClickDelayMs": 0,
   "submitStepDelayMs": 0,
   "submitStateWaitMs": 900,

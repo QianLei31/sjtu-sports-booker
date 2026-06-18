@@ -1733,6 +1733,31 @@ async function reloadVenueAtRelease(page, config) {
   }
 }
 
+async function refreshVenueAfterInitialNoSelectable(page, config) {
+  const dateWaitMs = Math.max(500, Number(config.initialNoSelectableDateWaitMs ?? 1200));
+
+  await reloadVenueAtRelease(page, config);
+  await refreshLoginIfNeeded(page, config, "initial-no-selectable-refresh");
+
+  if (await recoverExpiredSportsSession("initial-no-selectable-refresh")) {
+    if (config.venueName) {
+      await clickVenueByName(page, config);
+    } else {
+      await clickAnyVenue(page, config);
+    }
+  }
+
+  await assertAuthNotExpired("initial-no-selectable-refresh");
+  await assertLoggedIn(page, config, "initial-no-selectable-refresh");
+
+  if (!await waitForDateWithoutRefresh(page, config, dateWaitMs)) {
+    log(
+      `Target date was not visible after an initial no-selectable refresh ` +
+      `within ${dateWaitMs}ms; continuing the retry window.`
+    );
+  }
+}
+
 async function prepareSelectedSlot(page, config, attempt) {
   await clickTimeSlot(page, config);
 
@@ -1756,6 +1781,11 @@ async function completeBooking(page, config) {
   const maxAttempts = configuredAttemptLimit > 0
     ? Math.max(1, configuredAttemptLimit)
     : Math.max(1, Number(config.bookingSubmitSafetyLimit ?? 100));
+  const initialNoSelectableRetryMs = Math.max(
+    0,
+    Number(config.initialNoSelectableRetryMs ?? 6000)
+  );
+  const initialNoSelectableDeadline = Date.now() + initialNoSelectableRetryMs;
   config.rejectedSelections = [];
   log(
     `Booking will keep selecting untested cells until none remain ` +
@@ -1771,14 +1801,32 @@ async function completeBooking(page, config) {
     try {
       await prepareSelectedSlot(page, config, attempt);
     } catch (error) {
+      const timeSlotNotFound = /Could not find any configured time slot/.test(error.message);
+
       if (
         config.rejectedSelections.length &&
-        /Could not find any configured time slot/.test(error.message)
+        timeSlotNotFound
       ) {
         throw new Error(
           `All selectable cells were exhausted after ${config.rejectedSelections.length} ` +
           `authoritative server rejection(s). Last rejection: ${config.lastSubmitRejection}`
         );
+      }
+
+      if (
+        timeSlotNotFound &&
+        !config.rejectedSelections.length &&
+        Date.now() < initialNoSelectableDeadline
+      ) {
+        const remainingMs = Math.max(0, initialNoSelectableDeadline - Date.now());
+        log(
+          `No selectable target cells are visible yet; refreshing and retrying ` +
+          `during the initial ${initialNoSelectableRetryMs}ms release window ` +
+          `(${remainingMs}ms left).`
+        );
+        await refreshVenueAfterInitialNoSelectable(page, config);
+        attempt -= 1;
+        continue;
       }
 
       throw error;
