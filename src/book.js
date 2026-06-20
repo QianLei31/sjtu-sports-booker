@@ -1733,29 +1733,49 @@ async function reloadVenueAtRelease(page, config) {
   }
 }
 
-async function refreshVenueAfterInitialNoSelectable(page, config) {
-  const dateWaitMs = Math.max(500, Number(config.initialNoSelectableDateWaitMs ?? 1200));
+async function refreshVenueAfterInitialNoSelectable(page, config, deadlineMs) {
+  const dateWaitMs = Math.max(500, Number(config.initialNoSelectableDateWaitMs ?? 2500));
+  let refreshAttempt = 0;
 
-  await reloadVenueAtRelease(page, config);
-  await refreshLoginIfNeeded(page, config, "initial-no-selectable-refresh");
-
-  if (await recoverExpiredSportsSession("initial-no-selectable-refresh")) {
-    if (config.venueName) {
-      await clickVenueByName(page, config);
-    } else {
-      await clickAnyVenue(page, config);
-    }
-  }
-
-  await assertAuthNotExpired("initial-no-selectable-refresh");
-  await assertLoggedIn(page, config, "initial-no-selectable-refresh");
-
-  if (!await waitForDateWithoutRefresh(page, config, dateWaitMs)) {
+  while (Date.now() < deadlineMs) {
+    refreshAttempt += 1;
+    const remainingMs = Math.max(0, deadlineMs - Date.now());
     log(
-      `Target date was not visible after an initial no-selectable refresh ` +
-      `within ${dateWaitMs}ms; continuing the retry window.`
+      `Refreshing after an initially empty target grid ` +
+      `(${refreshAttempt}, ${remainingMs}ms left).`
+    );
+
+    await reloadVenueAtRelease(page, config);
+    await refreshLoginIfNeeded(page, config, "initial-no-selectable-refresh");
+
+    if (await recoverExpiredSportsSession("initial-no-selectable-refresh")) {
+      if (config.venueName) {
+        await clickVenueByName(page, config);
+      } else {
+        await clickAnyVenue(page, config);
+      }
+    }
+
+    await assertAuthNotExpired("initial-no-selectable-refresh");
+    await assertLoggedIn(page, config, "initial-no-selectable-refresh");
+
+    const targetSelected = await waitForDateWithoutRefresh(
+      page,
+      config,
+      Math.min(dateWaitMs, Math.max(0, deadlineMs - Date.now()))
+    );
+
+    if (targetSelected) {
+      return true;
+    }
+
+    log(
+      `Target date was not visible after refresh attempt ${refreshAttempt}; ` +
+      "will refresh again while the initial retry window remains open."
     );
   }
+
+  return false;
 }
 
 async function prepareSelectedSlot(page, config, attempt) {
@@ -1783,7 +1803,7 @@ async function completeBooking(page, config) {
     : Math.max(1, Number(config.bookingSubmitSafetyLimit ?? 100));
   const initialNoSelectableRetryMs = Math.max(
     0,
-    Number(config.initialNoSelectableRetryMs ?? 6000)
+    Number(config.initialNoSelectableRetryMs ?? 15000)
   );
   const initialNoSelectableDeadline = Date.now() + initialNoSelectableRetryMs;
   config.rejectedSelections = [];
@@ -1824,7 +1844,20 @@ async function completeBooking(page, config) {
           `during the initial ${initialNoSelectableRetryMs}ms release window ` +
           `(${remainingMs}ms left).`
         );
-        await refreshVenueAfterInitialNoSelectable(page, config);
+        const targetDateReady = await refreshVenueAfterInitialNoSelectable(
+          page,
+          config,
+          initialNoSelectableDeadline
+        );
+
+        if (!targetDateReady) {
+          throw new Error(
+            `Target date did not become selectable again during the ` +
+            `${initialNoSelectableRetryMs}ms initial no-selectable retry window. ` +
+            `Last scan: ${error.message}`
+          );
+        }
+
         attempt -= 1;
         continue;
       }
