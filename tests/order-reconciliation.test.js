@@ -74,4 +74,8 @@ test("supports known response shapes and local order timestamps", () => {
     parseLocalOrderTime("2026-06-13 12:00:15"),
     new Date(2026, 5, 13, 12, 0, 15).getTime()
   );
+  assert.equal(
+    parseLocalOrderTime("2026-12-08 12:00:05", { timeZone: "Asia/Shanghai" }),
+    Date.parse("2026-12-08T04:00:05Z")
+  );
 });

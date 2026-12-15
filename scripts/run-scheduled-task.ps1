@@ -7,17 +7,20 @@ param(
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
-$Now = Get-Date
-$ScheduledTime = $Now.Date.Add([TimeSpan]::Parse($At))
+$env:TZ = "Asia/Shanghai"
+$Zone = [System.TimeZoneInfo]::FindSystemTimeZoneById("China Standard Time")
+$UtcNow = [DateTime]::UtcNow
+$ShanghaiNow = [System.TimeZoneInfo]::ConvertTimeFromUtc($UtcNow, $Zone)
+$ScheduledTime = $ShanghaiNow.Date.Add([TimeSpan]::Parse($At))
 $LatestStart = $ScheduledTime.AddMinutes([Math]::Max(0, $LateWindowMinutes))
 
-if ($Now -lt $ScheduledTime.AddSeconds(-30)) {
-  Write-Host "Skipped: login/startup trigger arrived before today's scheduled time $At."
+if ($ShanghaiNow -lt $ScheduledTime.AddSeconds(-30)) {
+  Write-Host "Skipped: login/startup trigger arrived before today's Shanghai scheduled time $At."
   exit 0
 }
 
-if ($Now -gt $LatestStart) {
-  Write-Host "Skipped: current time is outside the late-start window ending at $($LatestStart.ToString('HH:mm:ss'))."
+if ($ShanghaiNow -gt $LatestStart) {
+  Write-Host "Skipped: current Shanghai time is outside the late-start window ending at $($LatestStart.ToString('HH:mm:ss'))."
   exit 0
 }
 

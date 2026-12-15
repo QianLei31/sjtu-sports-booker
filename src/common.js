@@ -8,25 +8,121 @@ import {
 } from "./config-runtime.js";
 
 export const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+export const MAX_RUN_LOG_BYTES = 5 * 1024 * 1024;
 let runLogStream = null;
+let runLogWriter = null;
+let stdoutBroken = false;
 
-function getRunLogStream() {
-  if (runLogStream) {
-    return runLogStream;
+export function isBrokenPipeError(error) {
+  const code = error?.code ?? error?.errno;
+  return code === "EPIPE" || code === "ERR_STREAM_DESTROYED";
+}
+
+if (typeof process !== "undefined" && process.stdout?.on) {
+  process.stdout.on("error", (error) => {
+    if (isBrokenPipeError(error)) {
+      stdoutBroken = true;
+    }
+  });
+}
+
+export function createCappedLogWriter(writeChunk, options = {}) {
+  const maxBytes = Math.max(256, Number(options.maxBytes ?? MAX_RUN_LOG_BYTES));
+  const onClose = typeof options.onClose === "function" ? options.onClose : () => {};
+  let bytesWritten = 0;
+  let truncated = false;
+
+  return {
+    get bytesWritten() {
+      return bytesWritten;
+    },
+    get truncated() {
+      return truncated;
+    },
+    write(line) {
+      if (truncated) {
+        return false;
+      }
+
+      const entry = `${line}\n`;
+      const entryBytes = Buffer.byteLength(entry, "utf8");
+
+      if (bytesWritten + entryBytes > maxBytes) {
+        truncated = true;
+        const limitLabel = maxBytes >= 1024 * 1024
+          ? `${Math.round(maxBytes / (1024 * 1024))}MB`
+          : `${Math.round(maxBytes / 1024)}KB`;
+        const notice = `[Run log reached ${limitLabel} safety limit; further file logging suppressed.]\n`;
+        try {
+          writeChunk(notice);
+        } catch {
+          // Ignore file write errors after cap.
+        }
+        onClose();
+        return false;
+      }
+
+      bytesWritten += entryBytes;
+      writeChunk(entry);
+      return true;
+    }
+  };
+}
+
+export const SHANGHAI_TIME_ZONE = "Asia/Shanghai";
+const SHANGHAI_UTC_OFFSET_MS = 8 * 60 * 60 * 1000;
+
+export function shanghaiDateParts(input = Date.now()) {
+  const unixMs = input instanceof Date ? input.getTime() : Number(input);
+  const shifted = new Date(unixMs + SHANGHAI_UTC_OFFSET_MS);
+  return {
+    day: shifted.getUTCDate(),
+    hours: shifted.getUTCHours(),
+    milliseconds: shifted.getUTCMilliseconds(),
+    minutes: shifted.getUTCMinutes(),
+    month: shifted.getUTCMonth() + 1,
+    seconds: shifted.getUTCSeconds(),
+    year: shifted.getUTCFullYear()
+  };
+}
+
+function getRunLogWriter() {
+  if (runLogWriter) {
+    return runLogWriter;
   }
 
   const dir = resolveFromRoot("output", "runs");
   fsSync.mkdirSync(dir, { recursive: true });
-  const date = new Date();
-  const yyyy = date.getFullYear();
-  const mm = String(date.getMonth() + 1).padStart(2, "0");
-  const dd = String(date.getDate()).padStart(2, "0");
+  const parts = shanghaiDateParts();
+  const yyyy = parts.year;
+  const mm = String(parts.month).padStart(2, "0");
+  const dd = String(parts.day).padStart(2, "0");
   const filePath = path.join(dir, `${yyyy}-${mm}-${dd}_${process.pid}.log`);
   runLogStream = fsSync.createWriteStream(filePath, { flags: "a" });
   runLogStream.on("error", () => {
     runLogStream = null;
   });
-  return runLogStream;
+  runLogWriter = createCappedLogWriter(
+    (chunk) => {
+      runLogStream?.write(chunk);
+    },
+    {
+      maxBytes: MAX_RUN_LOG_BYTES,
+      onClose: () => {
+        try {
+          runLogStream?.end();
+        } catch {
+          // Ignore close failures.
+        }
+        runLogStream = null;
+      }
+    }
+  );
+  return runLogWriter;
+}
+
+function writeRunLogLine(line) {
+  getRunLogWriter()?.write(line);
 }
 
 export function resolveFromRoot(...parts) {
@@ -90,23 +186,37 @@ export async function ensureDir(dirPath) {
 
 export function timestamp(date = new Date()) {
   const pad = (value) => String(value).padStart(2, "0");
+  const parts = shanghaiDateParts(date);
   return [
-    date.getFullYear(),
-    pad(date.getMonth() + 1),
-    pad(date.getDate())
+    parts.year,
+    pad(parts.month),
+    pad(parts.day)
   ].join("-") + "_" + [
-    pad(date.getHours()),
-    pad(date.getMinutes()),
-    pad(date.getSeconds())
+    pad(parts.hours),
+    pad(parts.minutes),
+    pad(parts.seconds)
   ].join("-");
 }
 
 export function log(message) {
-  const now = new Date();
-  const milliseconds = String(now.getMilliseconds()).padStart(3, "0");
-  const line = `[${now.toLocaleString()}.${milliseconds}] ${message}`;
-  console.log(line);
-  getRunLogStream()?.write(`${line}\n`);
+  const pad = (value) => String(value).padStart(2, "0");
+  const parts = shanghaiDateParts();
+  const milliseconds = String(parts.milliseconds).padStart(3, "0");
+  const datePart = `${parts.year}-${pad(parts.month)}-${pad(parts.day)}`;
+  const timePart = `${pad(parts.hours)}:${pad(parts.minutes)}:${pad(parts.seconds)}.${milliseconds}`;
+  const line = `[${datePart} ${timePart} ${SHANGHAI_TIME_ZONE}] ${message}`;
+
+  if (!stdoutBroken && process.stdout?.writable) {
+    try {
+      console.log(line);
+    } catch (error) {
+      if (isBrokenPipeError(error)) {
+        stdoutBroken = true;
+      }
+    }
+  }
+
+  writeRunLogLine(line);
 }
 
 export function sleep(ms) {
@@ -126,17 +236,29 @@ export function parseClock(clockText) {
   };
 }
 
-export async function waitUntilClock(clockText, options = {}) {
+export function targetClockEpochMs(clockText, nowMs = Date.now(), options = {}) {
   const { hours, minutes, seconds } = parseClock(clockText);
-  const now = new Date();
-  const target = new Date(now);
-  target.setHours(hours, minutes, seconds, 0);
+
+  if (options?.timeZone === "local") {
+    const target = new Date(nowMs);
+    target.setHours(hours, minutes, seconds, 0);
+    return target.getTime();
+  }
+
+  const parts = shanghaiDateParts(nowMs);
+  return Date.UTC(parts.year, parts.month - 1, parts.day, hours, minutes, seconds, 0) -
+    SHANGHAI_UTC_OFFSET_MS;
+}
+
+export async function waitUntilClock(clockText, options = {}) {
   const clockOffsetMs = Number(options.clockOffsetMs ?? 0);
   const advanceMs = Math.max(0, Number(options.advanceMs ?? 0));
-  const adjustedNowMs = Date.now() + clockOffsetMs;
-  const waitMs = target.getTime() - adjustedNowMs - advanceMs;
+  const timeZone = options.timeZone ?? SHANGHAI_TIME_ZONE;
+  const adjustedStartMs = Date.now() + clockOffsetMs;
+  const targetMs = targetClockEpochMs(clockText, adjustedStartMs, { timeZone });
+  const initialWaitMs = targetMs - adjustedStartMs - advanceMs;
 
-  if (waitMs <= 0) {
+  if (initialWaitMs <= 0) {
     log(`Release time ${clockText} (including advance) has already passed today; continuing immediately.`);
     return false;
   }
@@ -146,28 +268,94 @@ export async function waitUntilClock(clockText, options = {}) {
     clockOffsetMs ? `clock offset ${clockOffsetMs >= 0 ? "+" : ""}${clockOffsetMs.toFixed(1)}ms` : "",
     advanceMs ? `${advanceLabel} ${advanceMs}ms` : ""
   ].filter(Boolean).join(", ");
-  log(`Waiting until ${clockText}${timingDetails ? ` (${timingDetails})` : ""} (${Math.ceil(waitMs / 1000)}s).`);
-  await sleep(waitMs);
+  log(`Waiting until ${clockText}${timingDetails ? ` (${timingDetails})` : ""} (${Math.ceil(initialWaitMs / 1000)}s).`);
+
+  while (true) {
+    const remainingMs = targetMs - (Date.now() + clockOffsetMs) - advanceMs;
+
+    if (remainingMs <= 0) {
+      break;
+    }
+
+    if (remainingMs > 2000) {
+      const chunkMs = Math.min(remainingMs - 1000, 15000);
+      await sleep(Math.max(50, chunkMs));
+      if (typeof options.onWaitTick === "function") {
+        await options.onWaitTick();
+      }
+      continue;
+    }
+
+    if (remainingMs > 120) {
+      await sleep(Math.min(remainingMs - 40, 250));
+      continue;
+    }
+
+    await sleep(Math.max(1, remainingMs));
+  }
+
   return true;
 }
 
-export function dateCandidates(offsetDays) {
-  const date = new Date();
-  date.setDate(date.getDate() + Number(offsetDays));
+export function dateCandidates(offsetDays, options = {}) {
+  const baseMs = options?.now instanceof Date
+    ? options.now.getTime()
+    : Number(options?.now ?? Date.now());
+  let yyyy;
+  let month;
+  let day;
 
-  const yyyy = date.getFullYear();
-  const mm = String(date.getMonth() + 1).padStart(2, "0");
-  const dd = String(date.getDate()).padStart(2, "0");
-  const month = date.getMonth() + 1;
-  const day = date.getDate();
+  if (options?.timeZone === "local") {
+    const date = new Date(baseMs);
+    date.setDate(date.getDate() + Number(offsetDays));
+    yyyy = date.getFullYear();
+    month = date.getMonth() + 1;
+    day = date.getDate();
+  } else {
+    const shifted = new Date(baseMs + SHANGHAI_UTC_OFFSET_MS);
+    shifted.setUTCDate(shifted.getUTCDate() + Number(offsetDays));
+    yyyy = shifted.getUTCFullYear();
+    month = shifted.getUTCMonth() + 1;
+    day = shifted.getUTCDate();
+  }
 
-  return [
+  const mm = String(month).padStart(2, "0");
+  const dd = String(day).padStart(2, "0");
+
+  return [...new Set([
     `${mm}月${dd}日`,
     `${month}月${day}日`,
     `${yyyy}-${mm}-${dd}`,
     `${mm}-${dd}`,
     `${month}/${day}`
-  ];
+  ])];
+}
+
+export function dateCandidatesForText(dateText) {
+  const raw = String(dateText ?? "").trim();
+
+  if (!raw) {
+    return [];
+  }
+
+  const isoMatch = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(raw);
+
+  if (isoMatch) {
+    const yyyy = isoMatch[1];
+    const month = Number(isoMatch[2]);
+    const day = Number(isoMatch[3]);
+    const mm = String(month).padStart(2, "0");
+    const dd = String(day).padStart(2, "0");
+    return [...new Set([
+      `${mm}月${dd}日`,
+      `${month}月${day}日`,
+      `${yyyy}-${mm}-${dd}`,
+      `${mm}-${dd}`,
+      `${month}/${day}`
+    ])];
+  }
+
+  return [raw];
 }
 
 export async function screenshot(page, label) {
@@ -189,21 +377,52 @@ export function textLocator(page, text, exact = true) {
 }
 
 export async function clickVisibleText(page, text, options = {}) {
-  const timeout = options.timeout ?? 8000;
+  const timeout = Math.max(100, Number(options.timeout ?? 8000));
   const exact = options.exact ?? true;
   const label = options.label ?? text;
   const locator = textLocator(page, text, exact);
+  const deadline = Date.now() + timeout;
+  let lastError = null;
 
-  await locator.first().waitFor({ state: "visible", timeout });
-  const count = await locator.count();
+  while (Date.now() < deadline) {
+    const count = await locator.count().catch(() => 0);
 
-  for (let index = 0; index < count; index += 1) {
-    const item = locator.nth(index);
-    if (await item.isVisible().catch(() => false)) {
-      await item.click({ timeout });
-      log(`Clicked ${label}.`);
-      return true;
+    for (let index = 0; index < count; index += 1) {
+      const item = locator.nth(index);
+      const visible = await item.isVisible().catch(() => false);
+
+      if (!visible) {
+        continue;
+      }
+
+      const horizontallyInView = await item.evaluate((element) => {
+        const rect = element.getBoundingClientRect();
+        return rect.width > 0 &&
+          rect.height > 0 &&
+          rect.right > 0 &&
+          rect.left < window.innerWidth;
+      }).catch(() => false);
+
+      if (!horizontallyInView) {
+        continue;
+      }
+
+      const remaining = Math.max(200, deadline - Date.now());
+
+      try {
+        await item.click({ timeout: Math.min(remaining, 2500) });
+        log(`Clicked ${label}.`);
+        return true;
+      } catch (error) {
+        lastError = error;
+      }
     }
+
+    await page.waitForTimeout(80).catch(() => {});
+  }
+
+  if (lastError) {
+    throw lastError;
   }
 
   throw new Error(`Could not find a visible item for "${text}".`);

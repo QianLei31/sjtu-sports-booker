@@ -2,13 +2,26 @@ function normalizeText(value) {
   return String(value ?? "").replace(/\s+/g, "");
 }
 
-export function parseLocalOrderTime(value) {
+const SHANGHAI_UTC_OFFSET_MS = 8 * 60 * 60 * 1000;
+
+export function parseLocalOrderTime(value, options = {}) {
   const match = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})$/.exec(
     String(value ?? "").trim()
   );
 
   if (!match) {
     return Number.NaN;
+  }
+
+  if (options?.timeZone === "Asia/Shanghai") {
+    return Date.UTC(
+      Number(match[1]),
+      Number(match[2]) - 1,
+      Number(match[3]),
+      Number(match[4]),
+      Number(match[5]),
+      Number(match[6])
+    ) - SHANGHAI_UTC_OFFSET_MS;
   }
 
   return new Date(
@@ -75,13 +88,15 @@ export function findMatchingPersonalOrder(payload, expected) {
         return false;
       }
 
-      const createdAt = parseLocalOrderTime(record?.ordercreatement);
+      const timeOptions = expected?.timeZone ? { timeZone: expected.timeZone } : undefined;
+      const createdAt = parseLocalOrderTime(record?.ordercreatement, timeOptions);
       return !Number.isFinite(createdAt) ||
         !earliestCreatedAt ||
         createdAt >= earliestCreatedAt;
     })
-    .sort((left, right) =>
-      parseLocalOrderTime(right?.ordercreatement) -
-      parseLocalOrderTime(left?.ordercreatement)
-    )[0] ?? null;
+    .sort((left, right) => {
+      const timeOptions = expected?.timeZone ? { timeZone: expected.timeZone } : undefined;
+      return parseLocalOrderTime(right?.ordercreatement, timeOptions) -
+        parseLocalOrderTime(left?.ordercreatement, timeOptions);
+    })[0] ?? null;
 }

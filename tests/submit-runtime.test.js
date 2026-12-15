@@ -55,6 +55,10 @@ test("ConfirmOrder response classification separates retry and rejection scopes"
   }).action, "retry-same");
   assert.equal(classifyConfirmOrderResponse({
     code: 500,
+    msg: "您的操作过于频繁，请在休息一会儿后，再次尝试。"
+  }).action, "rate-limit");
+  assert.equal(classifyConfirmOrderResponse({
+    code: 500,
     msg: "场地7 2026-06-19 21:00-22:00 已被预定，请重新选择时段。"
   }).action, "reject-selection");
   assert.equal(classifyConfirmOrderResponse({
@@ -71,4 +75,35 @@ test("ConfirmOrder response classification separates retry and rejection scopes"
     data: "order-id",
     msg: "操作成功"
   }).action, "success");
+});
+
+test("both human-verification codes are treated as captcha, never retried", () => {
+  for (const code of [1002, 1003, "1002", "1003"]) {
+    const classification = classifyConfirmOrderResponse({
+      code,
+      msg: "请完成安全验证"
+    });
+
+    assert.equal(classification.action, "captcha", `code=${code} must be captcha`);
+  }
+
+  // A challenge announced only in the message body must also stop the run.
+  assert.equal(classifyConfirmOrderResponse({
+    code: 500,
+    msg: "请完成安全验证，请依次点击：天、地"
+  }).action, "captcha");
+
+  // 1003 must not fall through to the generic transient server retry.
+  assert.notEqual(classifyConfirmOrderResponse({
+    code: 1003,
+    msg: ""
+  }).action, "retry-same");
+});
+
+test("gym capacity full code=888 switches to backup slot instead of transient retry", () => {
+  const classified = classifyConfirmOrderResponse({
+    code: 888,
+    msg: "场地预定人数已满"
+  });
+  assert.equal(classified.action, "reject-selection");
 });

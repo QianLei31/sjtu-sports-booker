@@ -2,4 +2,7 @@ node_modules/
 .auth/
 output/
 tasks/
+dist/
+_archives/
+analog-circuit-draw*
 config.local.json

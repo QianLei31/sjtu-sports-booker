@@ -97,10 +97,23 @@ export function classifyConfirmOrderResponse(result) {
     };
   }
 
-  if (numericCode === 1002) {
+  // 1002 is the legacy slider captcha; 1003 is the point-and-click Chinese
+  // character challenge. Both are human verification gates: retrying them is
+  // what escalates the site's risk score, so they must never be retried
+  // automatically.
+  if (numericCode === 1002 || numericCode === 1003) {
     return {
       action: "captcha",
-      reason: `ConfirmOrder API requires captcha: ${message || "code=1002"}.`
+      reason: `ConfirmOrder API requires human verification: ` +
+        `${message || `code=${numericCode}`}.`
+    };
+  }
+
+  if (/人机验证|人机检测|安全验证|请依次点击|请完成验证/.test(message)) {
+    return {
+      action: "captcha",
+      reason: `ConfirmOrder API requires human verification: ` +
+        `code=${code ?? "unknown"} msg=${message}.`
     };
   }
 
@@ -112,6 +125,13 @@ export function classifyConfirmOrderResponse(result) {
     return {
       action: "auth",
       reason: `ConfirmOrder API requires login: code=${code ?? "unknown"} msg=${message || "unknown"}.`
+    };
+  }
+
+  if (/操作过于频繁|休息一会儿|请求过于频繁/.test(message)) {
+    return {
+      action: "rate-limit",
+      reason: `ConfirmOrder API rate-limited the request: code=${code ?? "unknown"} msg=${message}.`
     };
   }
 
@@ -129,7 +149,7 @@ export function classifyConfirmOrderResponse(result) {
     };
   }
 
-  if (/场地\d+.*已被预定|换个场地再试试|人太多/.test(message)) {
+  if (/场地\d+.*已被预定|已被预约|场地预定人数已满|预定人数已满|人数已满|名额已满|已约满|余位不足|换个场地再试试|人太多/.test(message)) {
     return {
       action: "reject-selection",
       reason: `ConfirmOrder API returned code=${code ?? "unknown"} msg=${message}.`

@@ -3,150 +3,298 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>SJTU 场馆预约</title>
+    <title>SJTU 场馆下单与预定</title>
     <link rel="stylesheet" href="/styles.css">
   </head>
   <body>
     <main class="app-shell">
-      <section class="toolbar">
-        <div>
-          <h1>场馆预约配置</h1>
-          <p>本地工具 · 默认闵行校区 · 支持指定或任意场馆</p>
+      <header class="topbar">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="4" width="18" height="17" rx="3"></rect>
+              <path d="M16 2v4M8 2v4M3 10h18"></path>
+              <path d="m9 15 2 2 4-4"></path>
+            </svg>
+          </div>
+          <div class="brand-title-row">
+            <h1>SJTU 场馆下单与预定</h1>
+            <span class="clock-pill">
+              <span class="clock-dot"></span>
+              <span id="beijingClock">北京时间 --:--:--</span>
+            </span>
+          </div>
         </div>
-        <div class="toolbar-actions">
-          <button id="saveBtn" class="primary" type="button">保存配置</button>
-          <button id="loginBtn" type="button">刷新登录态</button>
+
+        <div class="topbar-actions">
+          <span id="toastBadge" class="toast-badge" aria-live="polite"></span>
+          <button id="openSettingsBtn" class="btn ghost sm" type="button">运行设置</button>
+          <button id="loginBtn" class="btn primary sm" type="button">登录交大账号</button>
         </div>
-      </section>
+      </header>
 
-      <section class="layout">
-        <form id="configForm" class="panel">
-          <div class="section-title">目标</div>
-          <div class="grid two">
-            <label>
-              项目/类型
-              <select name="sportName" id="sportName"></select>
-            </label>
-            <label>
-              校区
-              <select name="campusName" id="campusName"></select>
-            </label>
-          </div>
-
-          <div class="segmented" role="group" aria-label="场馆模式">
-            <label>
-              <input type="radio" name="venueMode" value="specific">
-              <span>指定场馆</span>
-            </label>
-            <label>
-              <input type="radio" name="venueMode" value="any">
-              <span>任意场馆</span>
-            </label>
-          </div>
-
-          <label id="venueField">
-            场馆
-            <select name="venueName" id="venueName"></select>
-          </label>
-
-          <div class="section-title">时间</div>
-          <div class="grid three">
-            <label>
-              放场时间
-              <input name="releaseTime" type="time" step="1">
-            </label>
-            <label>
-              预约天数
-              <input name="dateOffsetDays" type="number" min="0" max="14">
-            </label>
-            <label>
-              指定日期文本
-              <input name="dateText" placeholder="留空自动匹配">
-            </label>
-          </div>
-
-          <label>
-            目标时段
-            <div id="slotList" class="slot-list"></div>
-          </label>
-
-          <div class="grid two">
-            <label>
-              指定场地
-              <input name="courtText" placeholder="留空自动找第一个可选格">
-            </label>
-            <label>
-              每次扫描间隔(ms)
-              <input name="seatScanDelayMs" type="number" min="0" max="500">
-            </label>
-          </div>
-
-          <div class="section-title">抢场参数</div>
-          <div class="grid three">
-            <label>
-              扫描次数
-              <input name="seatScanAttempts" type="number" min="1" max="200">
-            </label>
-            <label>
-              日期后等待(ms)
-              <input name="postDateClickDelayMs" type="number" min="0" max="2000">
-            </label>
-            <label>
-              格子后等待(ms)
-              <input name="afterSeatClickDelayMs" type="number" min="0" max="2000">
-            </label>
-          </div>
-
-          <div class="toggles">
-            <label><input name="preloadBeforeRelease" type="checkbox">提前进场馆页等待</label>
-            <label><input name="refreshAtRelease" type="checkbox">到点刷新</label>
-            <label><input name="headless" type="checkbox">无窗口运行</label>
-            <label><input name="dryRun" type="checkbox">Dry-run 默认开启</label>
-          </div>
-        </form>
-
-        <aside class="panel side">
-          <div class="section-title">执行</div>
-          <div class="action-group">
-            <div class="group-label">立即执行</div>
-            <div class="actions">
-              <button id="dryRunBtn" class="primary" type="button">Dry-run 测试</button>
-              <button id="liveBtn" class="danger" type="button">立即正式下单</button>
+      <section class="workspace">
+        <!-- ================= LEFT COLUMN: BOTH ZONES VISIBLE AT ONCE ================= -->
+        <div class="left-col">
+          <!-- ZONE 1: 直接下单区 -->
+          <form id="directForm" class="card zone-card zone-direct">
+            <div class="zone-head">
+              <div class="zone-title-group">
+                <span class="zone-dot direct"></span>
+                <h2>直接下单区</h2>
+                <span class="zone-hint">单次直下 / 多日候补捡漏</span>
+              </div>
+              <span id="directDateBadge" class="zone-pill direct">下单日：--</span>
             </div>
-            <p class="hint">点击后会直接启动正式下单流程，不注册每日任务。</p>
-          </div>
 
-          <div class="action-group">
-            <div class="group-label">每日任务</div>
-            <label>
-              任务启动时间
-              <input form="configForm" name="taskStartTime" type="time" step="1">
-            </label>
-            <div class="actions">
-              <button id="twoMinuteTaskBtn" type="button">设为2分钟后</button>
-              <button id="scheduleBtn" type="button">注册每日任务</button>
-              <button id="unscheduleBtn" type="button">删除全部任务</button>
+            <div class="field-grid three compact-grid">
+              <label class="field">
+                <span class="field-label">项目 / 类型</span>
+                <select name="sportName" id="directSportName"></select>
+              </label>
+              <label class="field">
+                <span class="field-label">校区</span>
+                <select name="campusName" id="directCampusName"></select>
+              </label>
+              <label class="field">
+                <span class="field-label">下单场馆</span>
+                <select name="venueName" id="directVenueName"></select>
+              </label>
             </div>
-            <p class="hint">放场时间用于页面内等待；任务启动时间用于 Windows 计划任务。普通任务需要 Windows 用户已登录，锁屏不影响运行。</p>
-          </div>
 
-          <div class="task-panel">
-            <div class="task-header">
-              <div class="group-label">已有任务</div>
-              <button id="refreshTasksBtn" type="button">刷新</button>
+            <div class="field compact-field">
+              <div class="date-bar">
+                <span class="field-label">下单日期</span>
+                <div class="quick-date-row" id="directQuickDates">
+                  <button class="quick-date-btn" type="button" data-offset="0">今天</button>
+                  <button class="quick-date-btn" type="button" data-offset="1">明天</button>
+                  <button class="quick-date-btn" type="button" data-offset="6">+6天</button>
+                  <button class="quick-date-btn" type="button" data-offset="7">+7天</button>
+                </div>
+                <div class="date-picker-wrap">
+                  <input name="dateText" id="directDateInput" type="date" aria-label="指定下单日期">
+                  <button id="clearDirectDateBtn" class="clear-date-btn hidden" type="button" title="恢复快捷天数">×</button>
+                </div>
+                <input name="dateOffsetDays" id="directDateOffsetInput" type="hidden" value="7">
+              </div>
             </div>
+
+            <div class="field compact-field">
+              <div class="field-label-row">
+                <span class="field-label">下单时段（07:00–22:00 全时段）</span>
+                <span class="field-tip">按点击顺序排首选 / 备选</span>
+              </div>
+              <div id="directSlotList" class="slot-grid-all"></div>
+            </div>
+
+            <div class="zone-actions three-btns">
+              <button id="liveBtn" class="btn primary zone-main-btn" type="button">
+                <span id="liveBtnText">立即下单</span>
+              </button>
+              <button id="pickupBtn" class="btn pickup" type="button" title="持续后台监测所选日期与时段空位，有人退单立刻锁单并桌面提醒">候补轮询</button>
+              <button id="dryRunBtn" class="btn subtle" type="button">演练测试</button>
+            </div>
+          </form>
+
+          <!-- ZONE 2: 长期预定区 -->
+          <form id="scheduleForm" class="card zone-card zone-schedule">
+            <div class="zone-head">
+              <div class="zone-title-group">
+                <span class="zone-dot schedule"></span>
+                <h2>长期预定区</h2>
+                <span class="zone-hint">每日定时蹲放场 · 自动顺延</span>
+              </div>
+              <span id="scheduleTargetPreview" class="zone-pill schedule">下次放场：--</span>
+            </div>
+
+            <div class="field-grid three compact-grid">
+              <label class="field">
+                <span class="field-label">项目 / 类型</span>
+                <select name="sportName" id="scheduleSportName"></select>
+              </label>
+              <label class="field">
+                <span class="field-label">校区</span>
+                <select name="campusName" id="scheduleCampusName"></select>
+              </label>
+              <label class="field">
+                <span class="field-label">预定场馆</span>
+                <select name="venueName" id="scheduleVenueName"></select>
+              </label>
+            </div>
+
+            <div class="field-grid three compact-grid">
+              <label class="field">
+                <span class="field-label">每日启动（北京）</span>
+                <input name="taskStartTime" id="scheduleTaskStartTime" type="time" step="1" value="11:58:00">
+              </label>
+              <label class="field">
+                <span class="field-label">放场时间（北京）</span>
+                <input name="releaseTime" id="scheduleReleaseTime" type="time" step="1" value="12:00:00">
+              </label>
+              <label class="field">
+                <span class="field-label">提前预定天数</span>
+                <input name="dateOffsetDays" id="scheduleDateOffsetDays" type="number" min="0" max="14" value="7">
+              </label>
+            </div>
+
+            <div class="field compact-field">
+              <div class="field-label-row">
+                <span class="field-label">预定时段（07:00–22:00 全时段）</span>
+                <span class="field-tip">按点击顺序排首选 / 备选</span>
+              </div>
+              <div id="scheduleSlotList" class="slot-grid-all"></div>
+            </div>
+
+            <div class="fallback-bar">
+              <label class="fallback-toggle">
+                <input name="postReleaseFallbackEnabled" id="scheduleFallbackEnabled" type="checkbox" checked>
+                <span>首发未中：放场 15m 后盯回流</span>
+              </label>
+              <div class="fallback-mins-wrap">
+                <input name="postReleaseFallbackMins" id="scheduleFallbackMins" type="number" min="1" max="30" value="5">
+                <span id="scheduleFallbackRangeHint">分钟（12:15–12:20）</span>
+              </div>
+            </div>
+
+            <div class="zone-actions">
+              <button id="scheduleBtn" class="btn success zone-main-btn" type="button">添加长期预定</button>
+              <button id="twoMinuteTaskBtn" class="btn subtle" type="button">2分钟后试跑</button>
+            </div>
+          </form>
+        </div>
+
+        <!-- ================= RIGHT COLUMN: OUTCOME & ACTIVE TASKS ================= -->
+        <div class="right-col">
+          <section class="card outcome-card">
+            <div class="outcome-toolbar">
+              <h2>下单结果与耗时</h2>
+              <div class="history-switcher">
+                <select id="runSelector" aria-label="选择运行记录"></select>
+              </div>
+            </div>
+
+            <div id="resultBanner" class="result-banner status-idle">
+              <div class="result-icon" id="resultIcon">•</div>
+              <div class="result-main">
+                <div class="result-title-row">
+                  <strong id="resultHeadline">等待下单</strong>
+                  <span id="resultTime" class="result-time"></span>
+                </div>
+                <p id="resultDetail" class="result-detail">在左侧「直接下单区」选好场馆、日期与时段后，点击「立即下单」即可。</p>
+              </div>
+              <button id="stopRunBtn" class="btn danger-outline sm hidden" type="button">停止候补</button>
+              <a id="payLinkBtn" class="btn success sm hidden" href="https://sports.sjtu.edu.cn/pc/#/order" target="_blank" rel="noreferrer">去官网付款 ↗</a>
+            </div>
+
+            <div id="resultFacts" class="facts-grid hidden">
+              <div class="fact-item">
+                <span class="fact-label">场馆 / 项目</span>
+                <strong id="factVenue" class="fact-value">-</strong>
+              </div>
+              <div class="fact-item">
+                <span class="fact-label">下单日期</span>
+                <strong id="factDate" class="fact-value">-</strong>
+              </div>
+              <div class="fact-item">
+                <span class="fact-label">选中时段 / 场地</span>
+                <strong id="factSelection" class="fact-value">-</strong>
+              </div>
+              <div class="fact-item">
+                <span class="fact-label">订单号</span>
+                <strong id="factOrder" class="fact-value mono">-</strong>
+              </div>
+            </div>
+
+            <div id="timingSection" class="timing-card hidden">
+              <div class="timing-head">
+                <div>
+                  <div class="timing-caption" id="timingCaption">从进场馆到下单总耗时</div>
+                  <div class="timing-big" id="timingTotal">-</div>
+                </div>
+                <div class="timing-range mono" id="timingRange"></div>
+              </div>
+              <div class="timing-bar" id="timingBar"></div>
+              <div class="timing-steps" id="timingSteps"></div>
+            </div>
+          </section>
+
+          <section class="card tasks-panel">
+            <div class="outcome-toolbar tasks-toolbar">
+              <div class="tasks-title-wrap">
+                <h2>已开启的长期预定</h2>
+                <span id="scheduleCountBadge" class="zone-count">0</span>
+              </div>
+              <div class="task-head-actions">
+                <button id="refreshTasksBtn" class="btn subtle xs" type="button">刷新</button>
+                <button id="unscheduleBtn" class="btn text-danger xs" type="button">清空全部</button>
+              </div>
+            </div>
+
+            <div id="scheduleFeedback" class="schedule-feedback hidden"></div>
             <div id="taskList" class="task-list">加载中...</div>
-          </div>
+          </section>
 
-          <div class="status">
-            <span id="statusDot"></span>
-            <span id="statusText">未运行</span>
-          </div>
-
-          <pre id="logBox" class="log-box"></pre>
-        </aside>
+          <section class="card log-card">
+            <details id="logDetails">
+              <summary class="log-summary">
+                <span>详细运行日志</span>
+                <button id="copyLogBtn" class="btn subtle xs" type="button">复制日志</button>
+              </summary>
+              <pre id="logBox" class="log-box">暂无日志</pre>
+            </details>
+          </section>
+        </div>
       </section>
     </main>
+
+    <!-- Optional Engine Settings Modal (kept completely out of the left panel) -->
+    <dialog id="settingsDialog" class="settings-dialog">
+      <form id="settingsForm" method="dialog" class="settings-box">
+        <div class="zone-head">
+          <h2>运行与窗口设置</h2>
+          <button id="closeSettingsBtn" class="btn subtle xs" type="button">关闭</button>
+        </div>
+        <label class="field">
+          <span class="field-label">指定场地号（留空则自动选择可用场地）</span>
+          <input name="courtText" placeholder="例如：场地3">
+        </label>
+        <div class="field-grid three">
+          <label class="field">
+            <span class="field-label">扫描次数</span>
+            <input name="seatScanAttempts" type="number" min="1" max="200">
+          </label>
+          <label class="field">
+            <span class="field-label">扫描间隔(ms)</span>
+            <input name="seatScanDelayMs" type="number" min="0" max="500">
+          </label>
+          <label class="field">
+            <span class="field-label">选格后等待(ms)</span>
+            <input name="afterSeatClickDelayMs" type="number" min="0" max="2000">
+          </label>
+        </div>
+        <div class="field-grid three">
+          <label class="field">
+            <span class="field-label">日期后等待(ms)</span>
+            <input name="postDateClickDelayMs" type="number" min="0" max="2000">
+          </label>
+          <label class="field">
+            <span class="field-label">验证留窗(秒)</span>
+            <input name="humanVerificationWaitSec" type="number" min="0" max="600">
+          </label>
+          <label class="field">
+            <span class="field-label">付款留窗(秒)</span>
+            <input name="paymentHandoffWaitSec" type="number" min="0" max="900">
+          </label>
+        </div>
+        <div class="toggle-grid">
+          <label class="toggle-item"><input name="headless" type="checkbox"><span>无窗口后台运行</span></label>
+        </div>
+        <div class="settings-actions">
+          <button id="logoutAccountBtn" class="btn text-danger sm" type="button">退出 / 切换交大账号</button>
+          <button id="saveSettingsBtn" class="btn primary sm" type="button">保存设置</button>
+        </div>
+      </form>
+    </dialog>
 
     <script src="/app.js"></script>
   </body>

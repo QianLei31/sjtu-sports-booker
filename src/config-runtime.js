@@ -9,6 +9,8 @@ export const TASK_OVERRIDE_KEYS = [
   "dryRun",
   "headless",
   "postDateClickDelayMs",
+  "postReleasePickupDelayMs",
+  "postReleasePickupWindowMs",
   "preloadBeforeRelease",
   "profileDir",
   "refreshAtRelease",

@@ -21,8 +21,20 @@ $Action = New-ScheduledTaskAction `
   -WorkingDirectory $Root
 
 $CurrentUser = "$env:USERDOMAIN\$env:USERNAME"
+$LocalZone = [System.TimeZoneInfo]::Local
+$ChinaZone = [System.TimeZoneInfo]::FindSystemTimeZoneById("China Standard Time")
+$NowShanghai = [System.TimeZoneInfo]::ConvertTimeFromUtc([DateTime]::UtcNow, $ChinaZone)
+$TargetShanghai = $NowShanghai.Date.Add([TimeSpan]::Parse($At))
+if ($TargetShanghai -le $NowShanghai) {
+  $TargetShanghai = $TargetShanghai.AddDays(1)
+}
+$TargetUtc = [System.TimeZoneInfo]::ConvertTimeToUtc(
+  [DateTime]::SpecifyKind($TargetShanghai, [DateTimeKind]::Unspecified),
+  $ChinaZone
+)
+$TargetLocal = [System.TimeZoneInfo]::ConvertTimeFromUtc($TargetUtc, $LocalZone)
 $Triggers = @(
-  (New-ScheduledTaskTrigger -Daily -At $At),
+  (New-ScheduledTaskTrigger -Daily -At $TargetLocal),
   (New-ScheduledTaskTrigger -AtLogOn -User $CurrentUser)
 )
 $Settings = New-ScheduledTaskSettingsSet `

@@ -89,7 +89,7 @@ export function parseSubmitRejections(text) {
     return [...new Set([...explicit, ...overload])];
   }
 
-  if (/已被预定|重新选择时段|请重新选择/.test(normalized)) {
+  if (/已被预定|已被预约|场地预定人数已满|预定人数已满|人数已满|名额已满|已约满|重新选择时段|请重新选择/.test(normalized)) {
     return ["Selected slot was rejected by the server as already booked."];
   }
 
@@ -139,13 +139,61 @@ export function rejectedSelectionForOutcome(
   return fallbackSelection ?? null;
 }
 
-export function targetDateIso(offsetDays, now = new Date()) {
-  const date = new Date(now);
+const SHANGHAI_UTC_OFFSET_MS = 8 * 60 * 60 * 1000;
+
+export function targetDateIso(offsetDays, now = new Date(), options = {}) {
+  const baseMs = now instanceof Date ? now.getTime() : Number(now);
+
+  if (options?.timeZone === "Asia/Shanghai") {
+    const shifted = new Date(baseMs + SHANGHAI_UTC_OFFSET_MS);
+    shifted.setUTCDate(shifted.getUTCDate() + Number(offsetDays));
+    const yyyy = shifted.getUTCFullYear();
+    const mm = String(shifted.getUTCMonth() + 1).padStart(2, "0");
+    const dd = String(shifted.getUTCDate()).padStart(2, "0");
+    return `${yyyy}-${mm}-${dd}`;
+  }
+
+  const date = new Date(baseMs);
   date.setDate(date.getDate() + Number(offsetDays));
   const yyyy = date.getFullYear();
   const mm = String(date.getMonth() + 1).padStart(2, "0");
   const dd = String(date.getDate()).padStart(2, "0");
   return `${yyyy}-${mm}-${dd}`;
+}
+
+export async function isSeatGridLoading(page) {
+  return page.evaluate(() => {
+    const isVisible = (element) => {
+      if (!(element instanceof HTMLElement)) {
+        return false;
+      }
+
+      if (
+        element.classList.contains("el-loading-fade-leave-active") ||
+        element.classList.contains("el-loading-fade-leave-to")
+      ) {
+        return false;
+      }
+
+      const rect = element.getBoundingClientRect();
+      const style = getComputedStyle(element);
+      return rect.width > 0 &&
+        rect.height > 0 &&
+        style.display !== "none" &&
+        style.visibility !== "hidden" &&
+        Number.parseFloat(style.opacity || "1") > 0;
+    };
+
+    const masks = document.querySelectorAll(".el-loading-mask");
+
+    for (const element of masks) {
+      if (isVisible(element)) {
+        return true;
+      }
+    }
+
+    return false;
+  }).catch(() => false);
 }
 
 export function analyzeDateProbeResponse(response, targetDate) {

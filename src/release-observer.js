@@ -118,6 +118,7 @@ export async function createReleaseObserver(mainPage, config) {
   }
 
   const browser = await chromium.launch({
+    args: ["--disable-dev-shm-usage"],
     headless: Boolean(config.headless)
   });
 
@@ -132,11 +133,11 @@ export async function createReleaseObserver(mainPage, config) {
     if (config.blockSportsImages !== false) {
       await context.route("https://sports.sjtu.edu.cn/**/*", (route) => {
         if (route.request().resourceType() === "image") {
-          void route.abort();
+          void route.abort().catch(() => {});
           return;
         }
 
-        void route.continue();
+        void route.continue().catch(() => {});
       });
     }
 

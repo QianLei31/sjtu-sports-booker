@@ -4,12 +4,19 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { ensureDir, loadConfig, resolveFromRoot, timestamp } from "./common.js";
 import { createTaskConfigDocument } from "./config-runtime.js";
+import { parseRunLog } from "./run-summary.js";
 
-const port = Number(process.env.GUI_PORT ?? 4317);
+const requestedPort = Number(process.env.GUI_PORT ?? 4317);
+const strictPort = process.env.GUI_PORT_STRICT === "1";
+const maxPortFallbackAttempts = 15;
 const publicDir = resolveFromRoot("public");
 const logsDir = resolveFromRoot("output", "gui");
+const serverStatePath = path.join(logsDir, "server.json");
+const runsDir = resolveFromRoot("output", "runs");
 const tasksDir = resolveFromRoot("tasks");
 const configPath = resolveFromRoot("config.json");
+const pickupConfigPath = resolveFromRoot(".auth", "pickup-runtime-config.json");
+const pickupProfileDir = resolveFromRoot(".auth", "pickup-monitor");
 const sportsStoragePath = resolveFromRoot(".auth", "sjtu-sports-storage.json");
 const maxLogLength = 60000;
 let activeProcess = null;
@@ -17,9 +24,11 @@ let lastRun = {
   command: "",
   exitCode: null,
   finishedAt: "",
+  mode: "",
   output: "",
   running: false,
-  startedAt: ""
+  startedAt: "",
+  stoppedByUser: false
 };
 
 const contentTypes = {
@@ -278,8 +287,15 @@ function buildScheduledTaskName(config, at, id) {
   return `SJTU Booking ${time} ${slot} ${suffix}`;
 }
 
-async function createScheduledTaskSnapshot(at) {
-  const config = await loadConfig();
+async function createScheduledTaskSnapshot(at, schedulePatch = null) {
+  const baseConfig = await loadConfig();
+  const config = schedulePatch && typeof schedulePatch === "object"
+    ? mergeConfig(baseConfig, {
+        ...schedulePatch,
+        dateText: "",
+        dryRun: false
+      })
+    : baseConfig;
   const id = `${timestamp()}-${Math.random().toString(36).slice(2, 8)}`;
   const taskName = buildScheduledTaskName(config, at, id);
   const slug = taskFileSlug(id) || id;
@@ -288,6 +304,8 @@ async function createScheduledTaskSnapshot(at) {
   const sourceProfileDir = resolveFromRoot(config.profileDir);
   const targetProfileDir = resolveFromRoot(profileDir);
   const taskConfig = createTaskConfigDocument(config, {
+    dateText: "",
+    dryRun: false,
     profileDir,
     taskName,
     taskStartTime: at
@@ -354,8 +372,12 @@ function buildTaskDisplayName(task, config) {
   }
 
   const venue = config.venueName || `${config.campusName || ""}任意场馆`;
-  const slot = firstTimeSlot(config) || "未选时段";
-  return `${config.sportName || "预约"} / ${venue} / ${slot} / 启动 ${config.taskStartTime || "未设置"}`;
+  const slots = Array.isArray(config.timeSlotTexts) && config.timeSlotTexts.length
+    ? config.timeSlotTexts.slice(0, 2).join(" / ")
+    : (firstTimeSlot(config) || "未选时段");
+  const startClock = String(config.taskStartTime || "未设置").slice(0, 5);
+  const releaseClock = String(config.releaseTime || "12:00:00").slice(0, 5);
+  return `${config.sportName || "预约"} · ${venue} · ${slots}（每日 ${startClock} 启动 / ${releaseClock} 放场）`;
 }
 
 function quotePowerShellString(value) {
@@ -418,13 +440,21 @@ async function listScheduledTasks() {
       if ($Arguments -match '(?:--config|-ConfigPath)\\s+(?:"([^"]+)"|(\\S+))') {
         $ConfigPath = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
       }
+      $ChinaZone = [System.TimeZoneInfo]::FindSystemTimeZoneById("China Standard Time")
+      $LocalZone = [System.TimeZoneInfo]::Local
+      $FormatChina = {
+        param($Dt)
+        if (-not $Dt -or $Dt.Year -lt 2000) { return "" }
+        $China = [System.TimeZoneInfo]::ConvertTime($Dt, $LocalZone, $ChinaZone)
+        return $China.ToString("yyyy-MM-dd HH:mm:ss") + " (北京时间)"
+      }
       [pscustomobject]@{
         actions = (($Task.Actions | ForEach-Object { ($_.Execute + ' ' + $_.Arguments).Trim() }) -join "\\n")
         configPath = $ConfigPath
         description = $Task.Description
-        lastRunTime = if ($Info -and $Info.LastRunTime) { $Info.LastRunTime.ToString("yyyy-MM-dd HH:mm:ss") } else { "" }
+        lastRunTime = if ($Info -and $Info.LastRunTime) { & $FormatChina $Info.LastRunTime } else { "" }
         lastTaskResult = if ($Info) { $Info.LastTaskResult } else { $null }
-        nextRunTime = if ($Info -and $Info.NextRunTime) { $Info.NextRunTime.ToString("yyyy-MM-dd HH:mm:ss") } else { "" }
+        nextRunTime = if ($Info -and $Info.NextRunTime) { & $FormatChina $Info.NextRunTime } else { "" }
         logonType = $Task.Principal.LogonType.ToString()
         runWhenLoggedOff = $Task.Principal.LogonType.ToString() -notin @("Interactive", "InteractiveToken", "None")
         state = $Task.State.ToString()
@@ -450,7 +480,20 @@ async function listScheduledTasks() {
     const config = await readTaskConfig(task.configPath);
     return {
       ...task,
-      displayName: buildTaskDisplayName(task, config)
+      displayName: buildTaskDisplayName(task, config),
+      taskConfig: config ? {
+        campusName: config.campusName ?? "闵行校区",
+        dateOffsetDays: Number(config.dateOffsetDays ?? 7),
+        postReleasePickupDelayMs: Number(config.postReleasePickupDelayMs ?? 900000),
+        postReleasePickupWindowMs: Number(config.postReleasePickupWindowMs ?? 300000),
+        releaseTime: config.releaseTime ?? "12:00:00",
+        sportName: config.sportName ?? "健身房",
+        taskStartTime: config.taskStartTime ?? "11:58:00",
+        timeSlotTexts: Array.isArray(config.timeSlotTexts) && config.timeSlotTexts.length
+          ? config.timeSlotTexts
+          : (config.timeSlotText ? [config.timeSlotText] : []),
+        venueName: config.venueName ?? ""
+      } : null
     };
   }));
 }
@@ -486,9 +529,174 @@ async function setScheduledTaskEnabled(taskName, taskPath = "\\", enabled = true
   return runPowerShell(script);
 }
 
+const MAX_RECENT_LOG_FILE_BYTES = 10 * 1024 * 1024;
+const MAX_RECENT_LOG_READ_BYTES = 128 * 1024;
+
+async function readLogTail(filePath, fileSize, maxBytes = MAX_RECENT_LOG_READ_BYTES) {
+  if (fileSize <= maxBytes) {
+    return fs.readFile(filePath, "utf8");
+  }
+
+  const handle = await fs.open(filePath, "r");
+  try {
+    const buffer = Buffer.alloc(maxBytes);
+    const { bytesRead } = await handle.read(buffer, 0, maxBytes, fileSize - maxBytes);
+    return buffer.subarray(0, bytesRead).toString("utf8");
+  } finally {
+    await handle.close();
+  }
+}
+
+async function listRecentRuns(limit = 8) {
+  let entries = [];
+
+  try {
+    entries = await fs.readdir(runsDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const files = await Promise.all(
+    entries
+      .filter((entry) => entry.isFile() && entry.name.endsWith(".log"))
+      .map(async (entry) => {
+        const filePath = path.join(runsDir, entry.name);
+        const stat = await fs.stat(filePath).catch(() => null);
+        return stat ? { filePath, mtimeMs: stat.mtimeMs, name: entry.name, size: stat.size } : null;
+      })
+  );
+
+  const candidates = files
+    .filter((item) => item && item.size >= 400 && item.size <= MAX_RECENT_LOG_FILE_BYTES)
+    .sort((left, right) => right.mtimeMs - left.mtimeMs)
+    .slice(0, 30);
+
+  const results = [];
+
+  for (const item of candidates) {
+    const output = await readLogTail(item.filePath, item.size).catch(() => "");
+
+    if (!output || output.includes("local-fixture") || output.includes("diagnostic-order")) {
+      continue;
+    }
+
+    const summary = parseRunLog(output, {
+      exitCode: output.includes("Failed:") ? 1 : (output.includes("human verification") ? 2 : 0),
+      running: false
+    });
+
+    if (summary.status === "idle") {
+      continue;
+    }
+
+    results.push({
+      fileName: item.name,
+      mtimeMs: item.mtimeMs,
+      output: output.length > maxLogLength ? output.slice(-maxLogLength) : output,
+      summary
+    });
+
+    if (results.length >= limit) {
+      break;
+    }
+  }
+
+  return results;
+}
+
+function notifyWindowsDesktop(title, bodyText) {
+  if (process.platform !== "win32") {
+    return;
+  }
+
+  const script = `
+    try {
+      [System.Media.SystemSounds]::Exclamation.Play()
+      Add-Type -AssemblyName System.Windows.Forms
+      $n = New-Object System.Windows.Forms.NotifyIcon
+      $n.Icon = [System.Drawing.SystemIcons]::Information
+      $n.BalloonTipIcon = 'Info'
+      $n.BalloonTipTitle = ${quotePowerShellString(title)}
+      $n.BalloonTipText = ${quotePowerShellString(bodyText)}
+      $n.Visible = $true
+      $n.ShowBalloonTip(15000)
+      Start-Sleep -Seconds 3
+      $n.Dispose()
+    } catch {}
+  `;
+  void runPowerShell(script).catch(() => {});
+}
+
+async function preparePickupRuntimeConfig(pickupDates = []) {
+  const baseConfig = await loadConfig();
+  const sourceProfileDir = resolveFromRoot(baseConfig.profileDir || ".auth/sjtu-sports-profile");
+
+  await fs.rm(pickupProfileDir, { force: true, recursive: true }).catch(() => {});
+  await fs.cp(sourceProfileDir, pickupProfileDir, { force: true, recursive: true }).catch(async () => {
+    await ensureDir(pickupProfileDir);
+  });
+
+  const cleanDates = Array.isArray(pickupDates)
+    ? [...new Set(pickupDates.map((d) => String(d ?? "").trim()).filter(Boolean))]
+    : [];
+
+  const runtimeDoc = {
+    ...baseConfig,
+    dateText: "",
+    dryRun: false,
+    headless: true,
+    humanVerificationWaitMs: 0,
+    paymentHandoffWaitMs: 0,
+    pickupMonitor: {
+      ...(cleanDates.length ? { dates: cleanDates } : { dateOffsets: [0, 1] }),
+      enabled: true,
+      fullReloadEveryMs: 600000,
+      heartbeatEveryMs: 300000,
+      jitterMs: 1500,
+      stepDelayMs: 4500
+    },
+    profileDir: ".auth/pickup-monitor"
+  };
+
+  await ensureDir(path.dirname(pickupConfigPath));
+  await fs.writeFile(pickupConfigPath, JSON.stringify(runtimeDoc, null, 2) + "\n", "utf8");
+  return pickupConfigPath;
+}
+
+async function stopActiveCommand() {
+  const child = activeProcess;
+  if (!child) {
+    return false;
+  }
+
+  lastRun.stoppedByUser = true;
+  appendRunOutput("\n[GUI] 已按你的操作停止当前任务。\n");
+
+  if (process.platform === "win32" && child.pid) {
+    await new Promise((resolve) => {
+      const killer = spawn("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], {
+        windowsHide: true
+      });
+      killer.on("close", () => resolve());
+      killer.on("error", () => resolve());
+    });
+  } else {
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      // Ignore already exited child.
+    }
+  }
+
+  activeProcess = null;
+  lastRun.running = false;
+  lastRun.finishedAt = new Date().toISOString();
+  return true;
+}
+
 async function startCommand(command, args, options = {}) {
   if (activeProcess) {
-    throw new Error("已有任务正在运行，请等待结束。");
+    throw new Error("已有任务正在运行，请先停止或等待结束。");
   }
 
   await ensureDir(logsDir);
@@ -498,6 +706,7 @@ async function startCommand(command, args, options = {}) {
     cwd: resolveFromRoot(),
     env: {
       ...process.env,
+      TZ: process.env.TZ || "Asia/Shanghai",
       ...(options.env ?? {})
     },
     shell: false,
@@ -509,9 +718,11 @@ async function startCommand(command, args, options = {}) {
     command: spawnSpec.display,
     exitCode: null,
     finishedAt: "",
+    mode: options.name ?? "",
     output: "",
     running: true,
-    startedAt: new Date().toISOString()
+    startedAt: new Date().toISOString(),
+    stoppedByUser: false
   };
 
   const logFile = path.join(logsDir, `${Date.now()}-${options.name ?? "run"}.log`);
@@ -529,11 +740,12 @@ async function startCommand(command, args, options = {}) {
   });
 
   child.on("close", (code) => {
-    activeProcess = null;
+    if (activeProcess === child) {
+      activeProcess = null;
+    }
     lastRun.exitCode = code;
     lastRun.finishedAt = new Date().toISOString();
     lastRun.running = false;
-    appendRunOutput(`\n[GUI] 任务结束，退出码 ${code}\n`);
   });
 
   return {
@@ -542,10 +754,59 @@ async function startCommand(command, args, options = {}) {
   };
 }
 
+async function readAuthStatus() {
+  try {
+    const raw = await fs.readFile(sportsStoragePath, "utf8");
+    const parsed = JSON.parse(raw);
+    const hasCookies = Array.isArray(parsed?.cookies) && parsed.cookies.length > 0;
+    return {
+      loggedIn: hasCookies,
+      savedAt: parsed?.savedAt ?? ""
+    };
+  } catch {
+    return {
+      loggedIn: false,
+      savedAt: ""
+    };
+  }
+}
+
+async function clearLocalAuthState() {
+  if (activeProcess) {
+    throw new Error("请先停止当前正在运行的任务，再切换或退出账号。");
+  }
+
+  const targets = [
+    sportsStoragePath,
+    resolveFromRoot(".auth", "sjtu-login.json"),
+    resolveFromRoot(".auth", "sjtu-sports-profile"),
+    pickupProfileDir
+  ];
+
+  for (const target of targets) {
+    await fs.rm(target, { force: true, recursive: true }).catch(() => {});
+  }
+}
+
 async function handleApi(request, response, url) {
   if (request.method === "GET" && url.pathname === "/api/config") {
+    const [config, authStatus] = await Promise.all([
+      loadConfig(),
+      readAuthStatus()
+    ]);
     sendJson(response, 200, {
-      config: await loadConfig()
+      app: "sjtu-sports-booking",
+      authStatus,
+      config
+    });
+    return;
+  }
+
+  if (request.method === "POST" && url.pathname === "/api/auth/logout") {
+    await clearLocalAuthState();
+    sendJson(response, 200, {
+      authStatus: await readAuthStatus(),
+      ok: true
     });
     return;
   }
@@ -588,7 +849,7 @@ async function handleApi(request, response, url) {
 
     if (mode === "schedule") {
       const at = normalizeScheduleTime(body.at);
-      const scheduledTask = await createScheduledTaskSnapshot(at);
+      const scheduledTask = await createScheduledTaskSnapshot(at, body.taskConfig ?? null);
       sendJson(response, 202, await startCommand("powershell.exe", [
         "-NoProfile",
         "-ExecutionPolicy",
@@ -610,12 +871,35 @@ async function handleApi(request, response, url) {
       return;
     }
 
+    if (mode === "pickup") {
+      const runtimeConfigPath = await preparePickupRuntimeConfig(body.pickupDates);
+      sendJson(
+        response,
+        202,
+        await startCommand(
+          process.execPath,
+          ["src/book.js", "--now", "--pickup", "--config", runtimeConfigPath],
+          { direct: true, name: "pickup" }
+        )
+      );
+      return;
+    }
+
     if (mode === "live") {
       sendJson(response, 202, await startCommand(npm, ["run", "book", "--", "--live", "--now"], { name: "live" }));
       return;
     }
 
     sendJson(response, 202, await startCommand(npm, ["run", "book", "--", "--dry-run", "--now"], { name: "dry-run" }));
+    return;
+  }
+
+  if (request.method === "POST" && url.pathname === "/api/run/stop") {
+    const stopped = await stopActiveCommand();
+    sendJson(response, 200, {
+      ok: true,
+      stopped
+    });
     return;
   }
 
@@ -663,7 +947,22 @@ async function handleApi(request, response, url) {
   }
 
   if (request.method === "GET" && url.pathname === "/api/run") {
-    sendJson(response, 200, lastRun);
+    sendJson(response, 200, {
+      ...lastRun,
+      summary: parseRunLog(lastRun.output, {
+        exitCode: lastRun.exitCode,
+        mode: lastRun.mode,
+        running: lastRun.running,
+        stoppedByUser: Boolean(lastRun.stoppedByUser)
+      })
+    });
+    return;
+  }
+
+  if (request.method === "GET" && url.pathname === "/api/recent-runs") {
+    sendJson(response, 200, {
+      runs: await listRecentRuns(8)
+    });
     return;
   }
 
@@ -706,6 +1005,64 @@ const server = http.createServer(async (request, response) => {
   }
 });
 
-server.listen(port, "127.0.0.1", () => {
-  console.log(`GUI ready: http://127.0.0.1:${port}`);
-});
+async function writeServerState(activePort) {
+  try {
+    await ensureDir(logsDir);
+    await fs.writeFile(
+      serverStatePath,
+      JSON.stringify(
+        {
+          app: "sjtu-sports-booking",
+          pid: process.pid,
+          port: activePort,
+          startedAt: new Date().toISOString(),
+          url: `http://127.0.0.1:${activePort}/`
+        },
+        null,
+        2
+      ) + "\n",
+      "utf8"
+    );
+  } catch {
+    // Best-effort runtime port metadata only.
+  }
+}
+
+function listenWithFallback(basePort, attempt = 0) {
+  const candidatePort =
+    basePort <= 0
+      ? 0
+      : attempt < maxPortFallbackAttempts
+        ? basePort + attempt
+        : 0;
+
+  const onError = (error) => {
+    server.removeListener("listening", onListening);
+    if (
+      error?.code === "EADDRINUSE" &&
+      !strictPort &&
+      basePort > 0 &&
+      attempt < maxPortFallbackAttempts
+    ) {
+      listenWithFallback(basePort, attempt + 1);
+      return;
+    }
+
+    console.error(`GUI server failed to bind 127.0.0.1:${candidatePort}: ${error?.message ?? error}`);
+    process.exit(1);
+  };
+
+  const onListening = () => {
+    server.removeListener("error", onError);
+    const address = server.address();
+    const activePort = typeof address === "object" && address ? address.port : candidatePort;
+    void writeServerState(activePort);
+    console.log(`GUI ready: http://127.0.0.1:${activePort}`);
+  };
+
+  server.once("error", onError);
+  server.once("listening", onListening);
+  server.listen(candidatePort, "127.0.0.1");
+}
+
+listenWithFallback(Number.isFinite(requestedPort) ? requestedPort : 4317);
